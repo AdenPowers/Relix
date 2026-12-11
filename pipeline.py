@@ -23,14 +23,7 @@ def _colorize_depth_inferno(depth_norm: np.ndarray, fg_mask: np.ndarray) -> Imag
 
 class DepthToMeshPipeline:
     def __init__(self):
-        depth_model_path = hf_hub_download(
-            repo_id="onnx-community/depth-anything-v2-small",
-            filename="onnx/model.onnx",
-        )
-        self.depth_session = ort.InferenceSession(
-            depth_model_path, providers=["CPUExecutionProvider"]
-        )
-        self.depth_input_name = self.depth_session.get_inputs()[0].name
+        self.depth_session = None
         self.seg_sessions = {}
 
     def _get_seg_session(self, model_name: str):
@@ -82,6 +75,13 @@ class DepthToMeshPipeline:
         return np.asarray(mask_pil, dtype=np.float32) / 255.0
 
     def predict_depth(self, pil_rgb: Image.Image) -> np.ndarray:
+        if self.depth_session is None:
+            model = hf_hub_download(
+                repo_id="onnx-community/depth-anything-v2-small",
+                filename="onnx/model.onnx",
+            )
+            self.depth_session = ort.InferenceSession(model, providers=["CPUExecutionProvider"])
+        input_name = self.depth_session.get_inputs()[0].name
         resized = pil_rgb.resize((518, 518), Image.Resampling.BICUBIC)
         tensor = np.asarray(resized, dtype=np.float32) / 255.0
         mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -89,7 +89,7 @@ class DepthToMeshPipeline:
         tensor = (tensor - mean) / std
         tensor = np.ascontiguousarray(np.transpose(tensor, (2, 0, 1))[None, ...])
 
-        depth = self.depth_session.run(None, {self.depth_input_name: tensor})[0]
+        depth = self.depth_session.run(None, {input_name: tensor})[0]
         return np.squeeze(depth).astype(np.float32)
 
     def compile_mesh(
@@ -100,6 +100,7 @@ class DepthToMeshPipeline:
         isolate_subject: bool = True,
         mask_threshold: float = 0.25,
         seg_model: str = "u2netp",
+        progress=None,
     ) -> dict:
         # 1. Normalize ANY input (.png, .webp, 16-bit, palette, RGBA) into a clean high-res RGB JPEG
         with Image.open(image_path) as pil_in:
@@ -142,12 +143,6 @@ class DepthToMeshPipeline:
         else:
             mask_work = self.predict_mask(pil_work, seg_model=seg_model)
 
-        depth_raw = self.predict_depth(pil_work)
-        depth_pil = Image.fromarray(depth_raw, mode="F").resize(
-            (ww, wh), Image.Resampling.BILINEAR
-        )
-        depth_work = np.asarray(depth_pil, dtype=np.float32)
-
         # 3. Compute tight bounding box on proxy -> crop full-res JPEG texture
         if isolate_subject:
             fg_pixels = np.where(mask_work >= mask_threshold)
@@ -164,7 +159,6 @@ class DepthToMeshPipeline:
 
         crop_rgb_work = np.asarray(pil_work, dtype=np.uint8)[wy0:wy1, wx0:wx1]
         crop_mask = mask_work[wy0:wy1, wx0:wx1]
-        crop_depth = depth_work[wy0:wy1, wx0:wx1]
 
         scale_x = full_w / float(ww)
         scale_y = full_h / float(wh)
@@ -185,6 +179,14 @@ class DepthToMeshPipeline:
             [crop_rgb_work, (fg_bool_work.astype(np.uint8)) * 255]
         )
         stage1_b64 = _encode_pil_png_b64(Image.fromarray(cutout_rgba, mode="RGBA"))
+        if progress:
+            progress("Isolation", stage1_b64)
+
+        depth_raw = self.predict_depth(pil_work)
+        depth_image = Image.fromarray(depth_raw, mode="F").resize(
+            (ww, wh), Image.Resampling.BILINEAR
+        )
+        crop_depth = np.asarray(depth_image, dtype=np.float32)[wy0:wy1, wx0:wx1]
 
         if np.any(fg_bool_work):
             d_min, d_max = crop_depth[fg_bool_work].min(), crop_depth[fg_bool_work].max()
@@ -197,11 +199,13 @@ class DepthToMeshPipeline:
             depth_norm = np.zeros_like(crop_depth)
 
         stage2_b64 = _encode_pil_png_b64(_colorize_depth_inferno(depth_norm, fg_bool_work))
+        if progress:
+            progress("Depth", stage2_b64)
 
         # 5. Build 3D mesh grid & embed JPEG UV texture
         aspect = tex_w / float(tex_h)
         gh = grid_size
-        gw = max(2, int(grid_size * aspect))
+        gw = min(2_000, max(2, int(grid_size * aspect)))
 
         depth_grid = np.asarray(
             Image.fromarray(depth_norm, mode="F").resize((gw, gh), Image.Resampling.BILINEAR),
@@ -240,6 +244,8 @@ class DepthToMeshPipeline:
                 fg_flat[faces[:, 0]] & fg_flat[faces[:, 1]] & fg_flat[faces[:, 2]]
             )
             faces = faces[valid_faces]
+        if not len(faces):
+            raise ValueError("Isolation removed the entire subject. Lower the mask threshold or turn isolation off.")
 
         material = trimesh.visual.material.PBRMaterial(
             baseColorTexture=pil_tex,

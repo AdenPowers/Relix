@@ -2,3 +2,6 @@ __pycache__/
 *.glb
 models/
 static/
+
+.venv/
+.DS_Store

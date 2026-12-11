@@ -4,7 +4,9 @@ Relix brings the Atheria workspace view into a standalone local window. It pairs
 
 ## Run on macOS
 
-From a local checkout of this repo, with Python 3.12 recommended:
+Double-click **Open Relix.command** in Finder from a local checkout. It prepares its Python environment on the first run. Python 3.12 is recommended.
+
+To launch from Terminal instead:
 
 ```sh
 python3 -m venv .venv
@@ -14,6 +16,14 @@ python3 Relix.py
 ```
 
 The window opens directly on your desktop and uses no local HTTP port. GitHub stores the project source and bundled assets. The Python environment, temporary working files, and model weights are local. The pipeline downloads its existing Hugging Face model weights on first use and caches them for later runs.
+
+## Run in GitHub Codespaces
+
+Create a Codespace from this repo. For an existing Codespace, pull `main` and run **Codespaces: Rebuild Container** from the Command Palette so it installs the Linux graphics libraries and starts the virtual desktop. Once setup finishes:
+
+1. Run `python3 Relix.py` in the Codespaces terminal.
+2. Open **Ports → Relix desktop (6080)** with the globe icon. Keep the port **Private**.
+3. Click **Connect** and enter `vscode` when prompted. Relix appears inside that desktop tab. In this mode the Python pipeline runs in the Codespace.
 
 ## Use the workspace
 

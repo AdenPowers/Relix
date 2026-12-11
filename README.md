@@ -2,28 +2,17 @@
 
 Relix brings the Atheria workspace view into a standalone local window. It pairs the existing Atherium liquid renderer and offline Relic catalog with the image-to-mesh pipeline.
 
-## Run on macOS
+## Run Relix
 
-Double-click **Open Relix.command** in Finder from a local checkout. It prepares its Python environment on the first run. Python 3.12 is recommended.
-
-To launch from Terminal instead:
+From the repository folder, run:
 
 ```sh
-python3 -m venv .venv
-source .venv/bin/activate
-python3 -m pip install -r requirements.txt
 python3 Relix.py
 ```
 
-The window opens directly on your desktop and uses no local HTTP port. GitHub stores the project source and bundled assets. The Python environment, temporary working files, and model weights are local. The pipeline downloads its existing Hugging Face model weights on first use and caches them for later runs.
+On macOS this opens the desktop window. Relix prepares its own Python environment on the first launch. Python 3.12 is recommended. The pipeline downloads its model weights on first use and caches them in the checkout.
 
-## Run in GitHub Codespaces
-
-Create a Codespace from this repo. For an existing Codespace, pull `main` and run **Codespaces: Rebuild Container** from the Command Palette so it installs the Linux graphics libraries and starts the virtual desktop. Once setup finishes:
-
-1. Run `python3 Relix.py` in the Codespaces terminal.
-2. Open **Ports → Relix desktop (6080)** with the globe icon. Keep the port **Private**.
-3. Click **Connect** and enter `vscode` when prompted. Relix appears inside that desktop tab. In this mode the Python pipeline runs in the Codespace.
+A new GitHub Codespace sets up a virtual desktop and opens its private **Relix desktop (6080)** tab. Run the same command in the Codespaces terminal. In the desktop tab, click **Connect** and enter `vscode` if prompted. The pipeline runs in the Codespace. If the Codespace was created before this configuration was added, pull `main` and run **Codespaces: Rebuild Container** once to apply it.
 
 ## Use the workspace
 

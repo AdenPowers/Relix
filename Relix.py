@@ -7,6 +7,11 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+if __name__ == "__main__":
+    from relix_runtime import start
+
+    start()
+
 from PIL import Image
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QPixmap

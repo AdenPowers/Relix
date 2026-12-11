@@ -13,32 +13,72 @@ if __name__ == "__main__":
     start()
 
 from PIL import Image
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QPixmap
+from PySide6.QtCore import QByteArray, QObject, QRectF, QSize, QRunnable, QThreadPool, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPixmap
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWebEngineCore import QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox,
-    QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QPushButton, QScrollArea, QSlider, QVBoxLayout, QWidget,
 )
 
-from relix_preview import ROOT, blob_mesh, glb_scene, image_payload, open_image, palette_color
+from relix_preview import ROOT, blob_mesh, glb_scene, image_payload, open_image
 from atherium.catalog import Catalog, SEED_SUFFIXES
 
 RENDERER = ROOT / "Relix" / "src" / "atherium" / "renderer.html"
 LOADING_MESH = ROOT / "Relix" / "assets" / "white-hole.mesh.json.gz"
 PRODUCT_IMAGES = ROOT / "Relix" / "library" / "images"
 STYLES = """
-QWidget { background: #161619; color: #edeef0; font-size: 14px; }
-QPushButton, QComboBox, QDoubleSpinBox { border: 0; border-radius: 8px; padding: 7px 11px; background: #242428; }
-QPushButton:hover { background: #34343a; }
-QPushButton:disabled { color: #75757b; }
-QLineEdit { border: 0; background: #242428; padding: 11px; border-radius: 8px; }
-QLabel#status { color: #acacb5; }
-QListWidget { border: 0; background: #202024; }
+QWidget { color: #f1f1f1; font-size: 14px; }
+QMainWindow, QWidget#relixPanel { background: #000; }
+QFrame#workspaceTabs { border-top: 1px solid #272729; background: #000; }
+QLabel#workspaceTitle { font-size: 14px; }
+QFrame#composerShell {
+    background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #2c2e30,stop:.50 #292b2d,stop:1 #202021);
+}
+QLineEdit#composerInput { border: 0; padding: 0; background: transparent; font-size: 15px; }
+QPushButton, QComboBox { border: 0; border-radius: 4px; padding: 6px 9px; background: #242426; }
+QPushButton:hover { background: #343436; }
+QPushButton#panelIcon { padding: 0; background: transparent; }
+QPushButton#panelIcon:hover, QPushButton#panelIcon:focus { background: #ffffff12; }
+QPushButton#panelIcon::menu-indicator { width: 0; image: none; }
+QLabel#status, QLabel#settingValue { color: #a0a0a4; }
+QDialog, QMenu, QListWidget { background: #181819; }
+QMenu::item { padding: 7px 22px; }
+QMenu::item:selected { background: #343436; }
+QListWidget { border: 1px solid #292929; }
 QListWidget::item { padding: 6px; }
+QSlider::groove:horizontal { height: 3px; background: #424244; border-radius: 1px; }
+QSlider::sub-page:horizontal { background: #9b9b9c; border-radius: 1px; }
+QSlider::handle:horizontal { width: 13px; background: #f3f3f3; margin: -5px 0; border-radius: 6px; }
+QSlider::handle:horizontal:disabled { background: #777; }
 """
+
+ICON_PATHS = {
+    "info": '<circle cx="12" cy="12" r="8.5"/><path d="M12 10.5v5.5m-1.5 0h3m-1.5-8.3v.1"/>',
+    "pencil": '<path d="m4.5 19.5 4.5-1 10-10-3.5-3.5-10 10-1 4.5Zm9-12.5 3.5 3.5"/>',
+    "download": '<path d="M12 4v12m-5-5 5 5 5-5M5 20h14"/>',
+    "close": '<path d="m6 6 12 12M18 6 6 18"/>',
+    "search": '<circle cx="10.5" cy="10.5" r="5.7"/><path d="m15 15 4.8 4.8"/>',
+    "add": '<path d="M12 5v14M5 12h14"/>',
+    "chevron": '<path d="m5 15 7-6 7 6"/>',
+    "send": '<path d="M4.5 12h14.7m-5.8-5.6 5.8 5.6-5.8 5.6"/>',
+    "gear": '<path d="m10.5 3-.7 2.6-1.7.8-2.4-1.2-2 2 1.2 2.4-.8 1.7-2.6.7v2.7l2.6.7.8 1.7-1.2 2.4 2 2 2.4-1.2 1.7.8.7 2.6h2.8l.7-2.6 1.7-.8 2.4 1.2 2-2-1.2-2.4.8-1.7 2.6-.7V12l-2.6-.7-.8-1.7 1.2-2.4-2-2-2.4 1.2-1.7-.8-.7-2.6z" transform="translate(1.2 0) scale(.9)"/><circle cx="12" cy="12" r="3.1"/>',
+}
+
+
+def panel_icon(name):
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ededed" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">{ICON_PATHS[name]}</svg>'
+    renderer = QSvgRenderer(QByteArray(svg.encode()))
+    pixels = QPixmap(40, 40)
+    pixels.setDevicePixelRatio(2)
+    pixels.fill(Qt.transparent)
+    painter = QPainter(pixels)
+    renderer.render(painter, QRectF(0, 0, 20, 20))
+    painter.end()
+    return QIcon(pixels)
 
 
 class TaskSignals(QObject):
@@ -72,7 +112,8 @@ class Preview(QWebEngineView):
         self.probes = 0
         self.settings().setAttribute(QWebEngineSettings.LocalContentCanAccessRemoteUrls, False)
         self.settings().setAttribute(QWebEngineSettings.LocalContentCanAccessFileUrls, False)
-        self.page().setBackgroundColor(QColor("#161619"))
+        self.page().setBackgroundColor(QColor("#000000"))
+        self.setContextMenuPolicy(Qt.NoContextMenu)
         self.loadFinished.connect(self._loaded)
         self.renderProcessTerminated.connect(lambda *_: self.failed.emit("The preview renderer stopped."))
         self.load(QUrl.fromLocalFile(str(RENDERER)))
@@ -114,7 +155,7 @@ class RelixWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Relix")
-        self.resize(510, 760)
+        self.resize(560, 790)
         self.setMinimumSize(380, 530)
         self.mode = "Search"
         self.image_path = None
@@ -126,58 +167,83 @@ class RelixWindow(QMainWindow):
         self.cache = TemporaryDirectory(prefix="relix-catalog-")
         self.catalog = None
 
-        main = QWidget()
+        main = QWidget(objectName="relixPanel")
         self.setCentralWidget(main)
         layout = QVBoxLayout(main)
-        layout.setContentsMargins(12, 10, 12, 12)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        tabs = QFrame(objectName="workspaceTabs")
+        tab_row = QHBoxLayout(tabs)
+        tab_row.setContentsMargins(20, 6, 20, 4)
+        tab_row.addWidget(QLabel("Relix", objectName="workspaceTitle"))
+        tab_row.addWidget(self.icon_button("close", "Close Relix", self.close))
+        tab_row.addStretch()
+        layout.addWidget(tabs)
+
         header = QHBoxLayout()
-        self.history = self.button("✎", "Pipeline stages", self.show_stages)
+        header.setContentsMargins(6, 0, 8, 0)
+        self.history = self.icon_button("pencil", "Pipeline stages", self.show_stages)
         self.history.hide()
         header.addWidget(self.history)
-        header.addWidget(self.button("ⓘ", "About the preview", self.show_info))
+        header.addWidget(self.icon_button("info", "About the preview", self.show_info))
         header.addStretch()
-        self.export = self.button("↓", "Download GLB", self.download)
+        self.export = self.icon_button("download", "Download GLB", self.download)
         self.export.hide()
         header.addWidget(self.export)
         layout.addLayout(header)
+
         self.preview = Preview()
         layout.addWidget(self.preview, 1)
+        footer = QVBoxLayout()
+        footer.setContentsMargins(18, 0, 18, 8)
+        footer.setSpacing(6)
         self.results = QListWidget()
         self.results.setMaximumHeight(150)
         self.results.itemActivated.connect(self.select_relic)
         self.results.itemClicked.connect(self.select_relic)
         self.results.hide()
-        layout.addWidget(self.results)
+        footer.addWidget(self.results)
 
         self.status = QLabel(objectName="status", wordWrap=True)
-        self.preview.failed.connect(self.status.setText)
-        layout.addWidget(self.status)
-        mode_row = QHBoxLayout()
-        mode_row.addStretch()
-        self.mode_button = QPushButton("Search ⌃")
-        self.mode_button.setAccessibleName("Choose Search or Create")
+        self.status.hide()
+        self.preview.failed.connect(self.set_status)
+        footer.addWidget(self.status)
+        self.mode_button = self.icon_button("chevron", "Choose Search or Create")
         menu = QMenu(self.mode_button)
         for mode in ("Search", "Create"):
             menu.addAction(mode, lambda _checked=False, selected=mode: self.choose_mode(selected))
         self.mode_button.setMenu(menu)
-        mode_row.addWidget(self.mode_button)
-        layout.addLayout(mode_row)
+        footer.addWidget(self.mode_button, 0, Qt.AlignRight)
 
-        composer = QHBoxLayout()
-        self.add = self.button("+", "Add image or import a GLB")
+        shell = QFrame(objectName="composerShell")
+        shell.setMinimumHeight(76)
+        composer = QHBoxLayout(shell)
+        composer.setContentsMargins(12, 10, 12, 10)
+        composer.setSpacing(7)
+        self.search_icon = QLabel()
+        self.search_icon.setFixedWidth(31)
+        self.search_icon.setAlignment(Qt.AlignCenter)
+        self.search_icon.setPixmap(panel_icon("search").pixmap(QSize(20, 20)))
+        composer.addWidget(self.search_icon)
+        self.add = self.icon_button("add", "Add image or import a GLB")
         attachments = QMenu(self.add)
         attachments.addAction("Add image…", self.add_image)
         attachments.addAction("Import GLB…", self.import_glb)
         self.add.setMenu(attachments)
         composer.addWidget(self.add)
-        self.input = QLineEdit()
+        self.input = QLineEdit(objectName="composerInput")
+        palette = self.input.palette()
+        palette.setColor(QPalette.PlaceholderText, QColor("#9c9c9e"))
+        self.input.setPalette(palette)
         self.input.returnPressed.connect(self.submit)
         composer.addWidget(self.input, 1)
-        self.settings_button = self.button("⚙", "Depth and isolation settings", self.show_settings)
+        self.settings_button = self.icon_button("gear", "Depth and isolation settings", self.show_settings)
         composer.addWidget(self.settings_button)
-        self.send = self.button("→", "Search Relics", self.submit)
+        self.send = self.icon_button("send", "Search Relics", self.submit)
         composer.addWidget(self.send)
-        layout.addLayout(composer)
+        footer.addWidget(shell)
+        layout.addLayout(footer)
         self.settings = {"isolate_subject": True, "seg_model": "u2netp",
                          "mask_threshold": .25, "depth_scale": .40}
         self.choose_mode("Search")
@@ -191,14 +257,27 @@ class RelixWindow(QMainWindow):
             button.clicked.connect(action)
         return button
 
+    @classmethod
+    def icon_button(cls, icon, name, action=None):
+        button = cls.button("", name, action)
+        button.setObjectName("panelIcon")
+        button.setIcon(panel_icon(icon))
+        button.setIconSize(QSize(20, 20))
+        button.setFixedSize(34, 34)
+        return button
+
+    def set_status(self, message):
+        self.status.setText(message)
+        self.status.setVisible(bool(message))
+
     def choose_mode(self, mode):
         self.mode = mode
-        self.mode_button.setText(mode + " ⌃")
+        self.mode_button.setToolTip(f"{mode} · choose Search or Create")
         creating = mode == "Create"
         self.input.setPlaceholderText(
-            "Describe your 3D asset and attach a reference image" if creating else "Search Relics")
+            "Describe your 3D asset and attach a reference image" if creating else "Search products — try T-shirt")
+        self.search_icon.setVisible(not creating)
         self.add.setVisible(creating)
-        self.settings_button.setVisible(creating)
         self.send.setAccessibleName("Create 3D asset" if creating else "Search Relics")
         self.results.setVisible(not creating and self.results.count() > 0)
         self.update_send()
@@ -215,7 +294,7 @@ class RelixWindow(QMainWindow):
             self, "Add reference image", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)")
         if name:
             self.image_path = Path(name)
-            self.status.setText(f"Ready to create from {self.image_path.name}")
+            self.set_status(f"Ready to create from {self.image_path.name}")
             self.update_send()
 
     def show_settings(self):
@@ -230,24 +309,37 @@ class RelixWindow(QMainWindow):
         masker.addItem("IS-Net", "isnet")
         masker.setCurrentIndex(masker.findData(self.settings["seg_model"]))
         layout.addRow("Isolation model", masker)
-        mask = QDoubleSpinBox()
-        mask.setRange(.05, .85)
-        mask.setSingleStep(.05)
-        mask.setValue(self.settings["mask_threshold"])
-        layout.addRow("Mask threshold", mask)
-        depth = QDoubleSpinBox()
-        depth.setRange(.10, 1)
-        depth.setSingleStep(.05)
-        depth.setValue(self.settings["depth_scale"])
-        layout.addRow("Depth", depth)
+        mask, mask_row = self.setting_slider("Mask threshold", .05, .85)
+        depth, depth_row = self.setting_slider("Depth", .10, 1.)
+        mask.setValue(round(self.settings["mask_threshold"] / .05))
+        depth.setValue(round(self.settings["depth_scale"] / .05))
+        layout.addRow("Mask threshold", mask_row)
+        layout.addRow("Depth", depth_row)
         masker.setEnabled(isolate.isChecked())
-        mask.setEnabled(isolate.isChecked())
+        mask_row.setEnabled(isolate.isChecked())
         isolate.toggled.connect(masker.setEnabled)
-        isolate.toggled.connect(mask.setEnabled)
+        isolate.toggled.connect(mask_row.setEnabled)
         layout.addRow(self.button("Done", "Apply settings", dialog.accept))
         if dialog.exec():
             self.settings = {"isolate_subject": isolate.isChecked(), "seg_model": masker.currentData(),
-                             "mask_threshold": mask.value(), "depth_scale": depth.value()}
+                             "mask_threshold": round(mask.value() * .05, 2),
+                             "depth_scale": round(depth.value() * .05, 2)}
+
+    @staticmethod
+    def setting_slider(title, low, high):
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        slider = QSlider(Qt.Horizontal)
+        slider.setAccessibleName(title)
+        slider.setRange(round(low / .05), round(high / .05))
+        slider.setMinimumWidth(170)
+        value = QLabel(f"{low:.2f}", objectName="settingValue")
+        value.setFixedWidth(35)
+        slider.valueChanged.connect(lambda step: value.setText(f"{step * .05:.2f}"))
+        layout.addWidget(slider)
+        layout.addWidget(value)
+        return slider, row
 
     def submit(self):
         if self.task is not None:
@@ -277,7 +369,7 @@ class RelixWindow(QMainWindow):
         if self.loading_relic:
             self.loading_relic = False
             self.preview.send(blob_mesh().payload())
-        self.status.setText(error)
+        self.set_status(error)
 
     def create_asset(self):
         path, settings = self.image_path, self.settings.copy()
@@ -285,7 +377,7 @@ class RelixWindow(QMainWindow):
         self.history.hide()
         self.export.hide()
         self.glb = None
-        self.status.setText("Preparing image…")
+        self.set_status("Preparing image…")
 
         def create(phase):
             image = open_image(path)
@@ -305,14 +397,16 @@ class RelixWindow(QMainWindow):
                 image.save(normalized)
                 output = self.pipeline.compile_mesh(str(normalized), progress=progress, **settings)
             binary = output["mesh"].export(file_type="glb")
-            return binary, glb_scene(binary, path.stem, backdrop=True,
-                                     palette=palette_color(image)), path.stem
+            cutout = base64.b64decode(output["stage1_cutout_b64"])
+            with Image.open(BytesIO(cutout)) as isolation:
+                scene = glb_scene(binary, path.stem, backing_mask=isolation.getchannel("A"))
+            return binary, scene, path.stem
 
         self.start(create, self.show_glb)
 
     def show_phase(self, name, scene, png):
         self.preview.send(scene)
-        self.status.setText({"Input": "Preparing isolation…", "Isolation": "Estimating depth…",
+        self.set_status({"Input": "Preparing isolation…", "Isolation": "Estimating depth…",
                              "Depth": "Building the mesh…"}.get(name, name))
         if png is not None:
             self.frames[name] = png
@@ -324,7 +418,7 @@ class RelixWindow(QMainWindow):
         self.preview.send(scene)
         self.export.show()
         self.history.setVisible(bool(self.frames))
-        self.status.setText("Ready to orbit · GLB available to download")
+        self.set_status("Ready to orbit · GLB available to download")
 
     def import_glb(self):
         path, _ = QFileDialog.getOpenFileName(self, "Import GLB", "", "GLB files (*.glb)")
@@ -335,7 +429,7 @@ class RelixWindow(QMainWindow):
         self.history.hide()
         self.export.hide()
         self.glb = None
-        self.status.setText("Opening GLB…")
+        self.set_status("Opening GLB…")
 
         def read(_phase):
             if source.stat().st_size > 64 * 1024 * 1024:
@@ -383,7 +477,7 @@ class RelixWindow(QMainWindow):
 
     def search_relics(self):
         query = self.input.text().strip()
-        self.status.setText("Searching the Relix library…")
+        self.set_status("Searching the Relix library…")
 
         def search(_phase):
             if self.catalog is None:
@@ -398,7 +492,7 @@ class RelixWindow(QMainWindow):
             self.results.addItem(row["name"])
             self.results.item(self.results.count() - 1).setData(Qt.UserRole, row)
         self.results.setVisible(self.mode == "Search" and bool(rows))
-        self.status.setText(f"{len(rows)} matching Relics" if rows else "No matching Relics.")
+        self.set_status(f"{len(rows)} matching Relics" if rows else "No matching Relics.")
 
     def select_relic(self, row):
         if self.task:
@@ -410,9 +504,9 @@ class RelixWindow(QMainWindow):
         image_url = product.get("image") or ""
         image_path = PRODUCT_IMAGES / (sha256(image_url.encode()).hexdigest() + ".png")
         if not has_mesh and not image_path.is_file():
-            self.status.setText("This Relic has no local preview in the bundled catalog.")
+            self.set_status("This Relic has no local preview in the bundled catalog.")
             return
-        self.status.setText(f"Loading {row.text()}…")
+        self.set_status(f"Loading {row.text()}…")
         self.loading_relic = True
         with gzip.open(LOADING_MESH, "rt") as source:
             self.preview.send({**json.load(source), "loadingSpin": True})
@@ -429,11 +523,11 @@ class RelixWindow(QMainWindow):
     def show_relic(self, payload):
         self.loading_relic = False
         self.preview.send(payload)
-        self.status.setText(payload["title"])
+        self.set_status(payload["title"])
 
     def closeEvent(self, event):
         if self.task is not None:
-            self.status.setText("Relix will be ready to close when the current task finishes.")
+            self.set_status("Relix will be ready to close when the current task finishes.")
             event.ignore()
             return
         self.cache.cleanup()

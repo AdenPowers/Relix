@@ -27,12 +27,27 @@ def pixel_texture(image):
         return "data:image/png;base64," + base64.b64encode(output.getvalue()).decode("ascii")
 
 
-def palette_color(image):
-    sample = np.array(image.convert("RGBA").resize((24, 24)))
-    visible = sample[:, :, :3][sample[:, :, 3] > 127]
-    if not visible.size:
-        return [0.7, 0.7, 0.7]
-    return (np.median(visible, axis=0) / 255).tolist()
+def padded_texture(image, cutout_mask):
+    # Carry subject colors beyond its edge so the liquid warp never pulls in the background.
+    level = image.convert("RGBA")
+    level.thumbnail((STAGE_SIZE, STAGE_SIZE), Image.Resampling.LANCZOS)
+    foreground = cutout_mask.resize(level.size, Image.Resampling.BILINEAR)
+    foreground = foreground.point([0] * 248 + [255] * 8)
+    if not foreground.getbbox():
+        return level
+    level.putalpha(foreground)
+    pyramid = [level]
+    while max(level.size) > 1:
+        size = tuple((length + 1) // 2 for length in level.size)
+        level = level.resize(size, Image.Resampling.BOX)
+        pyramid.append(level)
+    filled = level.convert("RGB")
+    for level in reversed(pyramid[:-1]):
+        filled = Image.composite(
+            level.convert("RGB"), filled.resize(level.size, Image.Resampling.BILINEAR),
+            level.getchannel("A"),
+        )
+    return filled
 
 
 def mesh_payload(title, vertices, faces, normals, uv, **material):
@@ -63,16 +78,67 @@ def open_image(path):
         return ImageOps.exif_transpose(image).convert("RGBA")
 
 
-def vertex_normals(mesh):
-    corners = mesh.vertices[mesh.faces]
+def vertex_normals(vertices, faces):
+    corners = vertices[faces]
     face_normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
-    normals = np.zeros_like(mesh.vertices)
-    np.add.at(normals, mesh.faces.ravel(), np.repeat(face_normals, 3, axis=0))
+    normals = np.zeros_like(vertices)
+    np.add.at(normals, faces.ravel(), np.repeat(face_normals, 3, axis=0))
     lengths = np.linalg.norm(normals, axis=1, keepdims=True)
     return normals / np.maximum(lengths, 1e-12)
 
 
-def glb_scene(data, title, *, backdrop=False, palette=None):
+def liquid_back(vertices, faces, uv):
+    """Continue the open relief surface around its own boundary to a rounded back."""
+    oriented = faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
+    _, first, counts = np.unique(
+        np.sort(oriented, axis=1), axis=0, return_index=True, return_counts=True,
+    )
+    boundary = oriented[first[counts == 1]]
+    if not len(boundary):
+        return vertices, faces, uv, np.zeros(len(vertices))
+
+    rim, rim_edges = np.unique(boundary, return_inverse=True)
+    rim_edges = rim_edges.reshape(-1, 2)
+    half_size = np.maximum(np.ptp(vertices[:, :2], axis=0) / 2, .03)
+    radius = np.linalg.norm(vertices[:, :2] / half_size, axis=1)
+    depth = .30 + .28 * np.ptp(vertices[:, 2])
+    rear_z = vertices[:, 2].min() - depth * (1 + .24 * np.exp(-2 * radius ** 2))
+    rear = np.column_stack((vertices[:, 0] * .86, vertices[:, 1] * .90, rear_z))
+
+    positions = [vertices]
+    coordinates = [uv]
+    flow = [np.zeros(len(vertices))]
+    triangles = [faces]
+    previous = boundary
+    offset = len(vertices)
+
+    # Each strip starts with the exact positions and UVs of the edge before it.
+    for fraction, width in ((.22, 1.01), (.52, .99), (.80, .94), (1., None)):
+        if width is None:
+            positions.append(rear)
+            coordinates.append(uv)
+            flow.append(np.ones(len(vertices)))
+            following = boundary + offset
+            triangles.append(faces[:, ::-1] + offset)
+        else:
+            strip = vertices[rim].copy()
+            strip[:, 0] *= width
+            strip[:, 1] *= 1 - .08 * fraction
+            strip[:, 2] += fraction * (rear_z[rim] - strip[:, 2])
+            positions.append(strip)
+            coordinates.append(uv[rim])
+            flow.append(np.full(len(rim), fraction))
+            following = rim_edges + offset
+            offset += len(rim)
+        a, b = previous.T
+        c, d = following.T
+        triangles.extend((np.column_stack((b, a, c)), np.column_stack((b, c, d))))
+        previous = following
+
+    return np.vstack(positions), np.vstack(triangles), np.vstack(coordinates), np.concatenate(flow)
+
+
+def glb_scene(data, title, *, backing_mask=None):
     """Read the exported bytes, including scene transforms and material UVs."""
     scene = trimesh.load_scene(io.BytesIO(data), file_type="glb", process=False, allow_remote=False)
     meshes = []
@@ -99,7 +165,6 @@ def glb_scene(data, title, *, backdrop=False, palette=None):
         raise ValueError("The GLB has invalid geometry bounds.")
     center = (lower + upper) / 2
     parts = []
-    color = palette
     for mesh in meshes:
         visual = mesh.visual
         material = getattr(visual, "material", None)
@@ -107,31 +172,21 @@ def glb_scene(data, title, *, backdrop=False, palette=None):
         uv = getattr(visual, "uv", None)
         style = {}
         if isinstance(image, Image.Image) and uv is not None and len(uv) == len(mesh.vertices):
+            if backing_mask is not None:
+                image = padded_texture(image, backing_mask)
             style["texture"] = pixel_texture(image)
-            if color is None:
-                color = palette_color(image)
         factor = getattr(material, "main_color", None)
         vertex_colors = getattr(visual, "vertex_colors", None) if visual.kind == "vertex" else None
         if vertex_colors is not None and len(vertex_colors) == len(mesh.vertices):
             style["colors"] = encode(np.asarray(vertex_colors)[:, :3] / 255, "<f4")
-            if color is None:
-                color = (np.median(vertex_colors[:, :3], axis=0) / 255).tolist()
         elif factor is not None and "texture" not in style:
             style["tint"] = (np.asarray(factor)[:3] / 255).tolist()
-            if color is None:
-                color = style["tint"]
         if uv is None or len(uv) != len(mesh.vertices):
             uv = np.zeros((len(mesh.vertices), 2))
-        parts.append(mesh_payload(
-            title, (mesh.vertices - center) * (2.0 / scale), mesh.faces,
-            vertex_normals(mesh), uv, **style,
-        ))
-    if backdrop:
-        liquid = blob_mesh().payload()
-        liquid.update(
-            tint=color if color is not None else [0.7, 0.7, 0.7],
-            scale=[max(0.85, float(extent[0] / scale) * 1.13), 0.66, 0.28],
-            offset=[0, 0, float(-extent[2] / scale - 0.30)],
-        )
-        parts.insert(0, liquid)
+        vertices = (mesh.vertices - center) * (2.0 / scale)
+        faces = mesh.faces
+        if backing_mask is not None and "texture" in style:
+            vertices, faces, uv, flow = liquid_back(vertices, faces, uv)
+            style["flow"] = encode(flow, "<f4")
+        parts.append(mesh_payload(title, vertices, faces, vertex_normals(vertices, faces), uv, **style))
     return {"title": title, "parts": parts}

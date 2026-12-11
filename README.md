@@ -17,8 +17,8 @@ A new GitHub Codespace sets up a virtual desktop and opens its private **Relix d
 ## Use the workspace
 
 - **Search** opens the bundled Relic catalog. Select an item to view its mesh or cached image when one is available.
-- **Create** opens the image workflow. Use **+** to attach an image, set depth and isolation with **⚙**, and press **→**. The text field is reserved for a future image generator.
+- **Create** opens the image workflow. Use **+** to attach an image, adjust the depth and mask threshold sliders with **⚙**, and press **→**. The text field is reserved for a future image generator.
 - The liquid sweep shows the input, isolation, depth map, and final mesh in order. Use **✎** to review the phase images and **↓** to save the GLB.
-- **+ → Import GLB** opens an existing GLB in the same local preview. Drag to orbit and Control-scroll to zoom. The animated liquid backing is part of the preview for image-created meshes. Download saves the textured mesh from the original pipeline.
+- **+ → Import GLB** opens an existing GLB in the same local preview. Drag to orbit and Control-scroll to zoom. In the preview, the animated liquid continues from the created mesh’s edge and uses its image texture. Download saves the textured mesh from the original pipeline.
 
 The native entry point is `Relix.py`. The pipeline remains in `pipeline.py`, and the WebGL renderer and bundled catalog live under `Relix/src/atherium/`.

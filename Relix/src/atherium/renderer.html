@@ -7,9 +7,9 @@ window.rendererReady=false;
 if(!gl){document.getElementById('error').textContent='Atherium requires GPU rendering. WebGL 2 is unavailable.';}else{
 const vertex=`#version 300 es
 precision highp float;
-in vec3 position;in vec3 normal;in vec2 texcoord;in vec3 vertexColor;
+in vec3 position;in vec3 normal;in vec2 texcoord;in vec3 vertexColor;in float liquidFlow;
 uniform float time;uniform float wave;uniform bool blob;uniform bool thinking;uniform mat4 matrix;uniform mat3 rotation;uniform vec3 geometryScale;uniform vec3 meshOffset;
-out vec3 N;out vec3 P;out vec2 UV;out vec3 surfaceColor;
+out vec3 N;out vec3 P;out vec2 UV;out vec3 surfaceColor;out float flow;
 void main(){
  vec3 p=position;vec3 n=normal;
  if(blob){
@@ -18,21 +18,48 @@ void main(){
   float radius=1.+sin(phi*2.+lx*.75+ly*.35)*.068*e+cos(theta*3.+lx*.55-ly*.42)*.048+sin((phi+theta)*3.+lx*.38+ly*.52)*.026*e+cos(phi*9.-theta*6.+lx*.9+ly*.7)*.009*e;
   p*=radius*vec3(1.03,1.,.97);
  }
+ // Keep the first ring attached to the relief as the rear surface moves.
+ float motion=liquidFlow*liquidFlow;
+ float wavePhase=time*2.1+position.y*10.+position.x*5.;
+ p.x+=motion*.036*sin(wavePhase);
+ p.y+=motion*.018*sin(wavePhase*.7+position.z*8.);
+ p.z+=motion*.054*sin(wavePhase+position.z*21.);
  vec3 rotated=rotation*(p*geometryScale+meshOffset);
  float band=exp(-pow((rotated.y-wave)/.095,2.));
  rotated+=normalize(rotation*n)*band*.045;
- P=rotated;N=rotation*(n/max(geometryScale,vec3(.001)));UV=texcoord;surfaceColor=vertexColor;gl_Position=matrix*vec4(P,1.);
+ P=rotated;N=rotation*(n/max(geometryScale,vec3(.001)));UV=texcoord;surfaceColor=vertexColor;flow=liquidFlow;gl_Position=matrix*vec4(P,1.);
 }`;
 const fragment=`#version 300 es
 precision highp float;
-in vec3 N;in vec3 P;in vec2 UV;in vec3 surfaceColor;out vec4 color;
-uniform float time;uniform sampler2D skin;uniform bool hasSkin;uniform bool directTexture;uniform vec3 tint;uniform vec2 tile;
+in vec3 N;in vec3 P;in vec2 UV;in vec3 surfaceColor;in float flow;out vec4 color;
+uniform float time;uniform sampler2D skin;uniform bool hasSkin;uniform bool directTexture;uniform bool liquidTexture;uniform vec3 tint;uniform vec2 tile;
 uniform float cutoff;uniform float wave;uniform int side;uniform vec2 resolution;uniform float meshOpacity;
 void main(){
  float y=P.y;
  if(side==1&&y<cutoff)discard;
  if(side==2&&y>=cutoff)discard;
- if(directTexture){vec4 pixel=texture(skin,UV);if(pixel.a<.05)discard;color=vec4(pixel.rgb,pixel.a*meshOpacity);return;}
+ if(directTexture){
+  vec4 pixel=texture(skin,UV);
+  if(liquidTexture){
+   if(flow>0.){
+    // The texture is padded with subject colors, and the UV stays unchanged at the seam.
+    float amount=smoothstep(0.,.86,flow);
+    float phase=UV.y*29.+flow*8.-time*2.;
+    vec2 warp=vec2(.105*sin(phase)+.047*sin(phase*1.87+UV.x*11.),
+                   .042*sin(phase*.64+UV.x*13.+time*.48));
+    pixel.rgb=mix(pixel.rgb,texture(skin,UV+amount*warp).rgb,amount);
+    vec3 n=normalize(N);
+    if(!gl_FrontFacing)n=-n;
+    vec3 light=normalize(vec3(-.35,.55,1.));
+    vec3 view=normalize(vec3(0.,0.,6.4)-P);
+    float glint=pow(max(dot(n,normalize(light+view)),0.),24.);
+    float ripple=.97+.11*sin(phase+UV.x*10.);
+    pixel.rgb*=mix(1.,ripple+glint*.24,amount);
+   }
+  }else if(pixel.a<.05)discard;
+  color=vec4(pixel.rgb,pixel.a*meshOpacity);
+  return;
+ }
  float motion=time*2.;vec2 uv=UV+vec2(sin(UV.y*18.+motion*2.4)*.0014+sin((UV.x+UV.y)*31.-motion*1.8)*.0007,-motion*.006+sin(UV.x*14.+motion*1.6)*.001);
  if(hasSkin){color=vec4(texture(skin,uv/tile).rgb*tint,meshOpacity);return;}
  float a=sin(UV.y*28.+time*3.2),b=sin(UV.x*24.-time*2.8),c=sin((UV.x+UV.y)*19.+time*2.1);
@@ -51,7 +78,7 @@ function program(v,f){
 }
 try{
 const prog=program(vertex,fragment);
-const locations={};for(const n of ['time','wave','blob','thinking','matrix','rotation','skin','hasSkin','tint','tile','cutoff','side','resolution','geometryScale','meshOpacity','meshOffset','directTexture'])locations[n]=gl.getUniformLocation(prog,n);
+const locations={};for(const n of ['time','wave','blob','thinking','matrix','rotation','skin','hasSkin','tint','tile','cutoff','side','resolution','geometryScale','meshOpacity','meshOffset','directTexture','liquidTexture'])locations[n]=gl.getUniformLocation(prog,n);
 function typed(s,type){if(Uint8Array.fromBase64){const b=Uint8Array.fromBase64(s);return new type(b.buffer,b.byteOffset,b.byteLength/type.BYTES_PER_ELEMENT);}const b=atob(s),bytes=new Uint8Array(b.length);for(let i=0;i<b.length;i++)bytes[i]=b.charCodeAt(i);return new type(bytes.buffer);}
 function mesh(data){
  const vao=gl.createVertexArray();gl.bindVertexArray(vao);const buffers=[];
@@ -64,9 +91,15 @@ function mesh(data){
   gl.bufferData(gl.ARRAY_BUFFER,typed(data.colors,Float32Array),gl.STATIC_DRAW);
   gl.enableVertexAttribArray(colorAttribute);gl.vertexAttribPointer(colorAttribute,3,gl.FLOAT,false,0,0);
  }else{gl.disableVertexAttribArray(colorAttribute);gl.vertexAttrib3f(colorAttribute,1,1,1);}
+ const flowAttribute=gl.getAttribLocation(prog,'liquidFlow');
+ if(data.flow){
+  const flowBuffer=gl.createBuffer();buffers.push(flowBuffer);gl.bindBuffer(gl.ARRAY_BUFFER,flowBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER,typed(data.flow,Float32Array),gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(flowAttribute);gl.vertexAttribPointer(flowAttribute,1,gl.FLOAT,false,0,0);
+ }else{gl.disableVertexAttribArray(flowAttribute);gl.vertexAttrib1f(flowAttribute,0);}
  const buffer=gl.createBuffer();buffers.push(buffer);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,buffer);const indices=typed(data.indices,Uint32Array);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,indices,gl.STATIC_DRAW);gl.bindVertexArray(null);return {vao,buffers,count:indices.length,blob:data.blob,title:data.title,
   loadingSpin:data.loadingSpin===true,created:performance.now(),texture:data.textureHandle,
-  planar:data.planar,tint:data.tint,scale:data.scale,offset:data.offset};
+  liquid:!!data.flow,planar:data.planar,tint:data.tint,scale:data.scale,offset:data.offset};
 }
 function dispose(m){
  if(!m)return;
@@ -149,7 +182,7 @@ function draw(m,time,side,cutoff,wave=-10,scale=neutralScale,opacity=1){
  gl.uniformMatrix4fv(locations.matrix,false,new Float32Array([f/aspect,0,0,0,0,f,0,0,0,0,-(far+near)/(far-near),-1,0,0,z*(far+near)/(far-near)-2*far*near/(far-near),z]));
  gl.uniform3fv(locations.geometryScale,m.scale?scale.map((n,i)=>n*m.scale[i]):scale);
  gl.uniform3fv(locations.meshOffset,m.offset??[0,0,0]);gl.uniform1f(locations.meshOpacity,opacity);
- gl.uniform3fv(locations.tint,m.loadingSpin?white:(m.tint??tint));gl.uniform2fv(locations.tile,m.blob?tile:[.55,tile[1]*.55/.72]);gl.uniform1i(locations.hasSkin,hasSkin&&!m.loadingSpin?1:0);gl.uniform1i(locations.skin,0);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,m.texture??skinTexture);gl.uniform1i(locations.directTexture,!!m.texture);gl.uniform1f(locations.cutoff,cutoff);gl.uniform1i(locations.side,side);gl.uniform2f(locations.resolution,canvas.width,canvas.height);
+ gl.uniform3fv(locations.tint,m.loadingSpin?white:(m.tint??tint));gl.uniform2fv(locations.tile,m.blob?tile:[.55,tile[1]*.55/.72]);gl.uniform1i(locations.hasSkin,hasSkin&&!m.loadingSpin?1:0);gl.uniform1i(locations.skin,0);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,m.texture??skinTexture);gl.uniform1i(locations.directTexture,!!m.texture);gl.uniform1i(locations.liquidTexture,m.liquid);gl.uniform1f(locations.cutoff,cutoff);gl.uniform1i(locations.side,side);gl.uniform2f(locations.resolution,canvas.width,canvas.height);
  gl.drawElements(gl.TRIANGLES,m.count,gl.UNSIGNED_INT,0);
 }
 function frame(now){

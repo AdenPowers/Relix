@@ -1,10 +1,12 @@
 import base64
 import io
+import os
 import numpy as np
 import onnxruntime as ort
 from PIL import Image, ImageFilter
 import trimesh
 from huggingface_hub import hf_hub_download
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 def _encode_pil_png_b64(pil_img: Image.Image) -> str:
     buf = io.BytesIO()
@@ -21,6 +23,20 @@ def _colorize_depth_inferno(depth_norm: np.ndarray, fg_mask: np.ndarray) -> Imag
     rgb[~fg_mask] = (28, 30, 36)
     return Image.fromarray(rgb, mode="RGB")
 
+def _model_file(repo_id, filename):
+    try:
+        return hf_hub_download(repo_id=repo_id, filename=filename, local_files_only=True)
+    except LocalEntryNotFoundError:
+        return hf_hub_download(repo_id=repo_id, filename=filename)
+
+
+def _cpu_session(path):
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = min(4, max(1, (os.cpu_count() or 2) // 2))
+    options.inter_op_num_threads = 1
+    return ort.InferenceSession(path, sess_options=options, providers=["CPUExecutionProvider"])
+
+
 class DepthToMeshPipeline:
     def __init__(self):
         self.depth_session = None
@@ -31,12 +47,7 @@ class DepthToMeshPipeline:
             filename = (
                 "isnet-general-use.onnx" if model_name == "isnet" else "u2netp.onnx"
             )
-            seg_path = hf_hub_download(
-                repo_id="tomjackson2023/rembg", filename=filename
-            )
-            sess = ort.InferenceSession(
-                seg_path, providers=["CPUExecutionProvider"]
-            )
+            sess = _cpu_session(_model_file("tomjackson2023/rembg", filename))
             self.seg_sessions[model_name] = (sess, sess.get_inputs()[0].name)
         return self.seg_sessions[model_name]
 
@@ -76,11 +87,9 @@ class DepthToMeshPipeline:
 
     def predict_depth(self, pil_rgb: Image.Image) -> np.ndarray:
         if self.depth_session is None:
-            model = hf_hub_download(
-                repo_id="onnx-community/depth-anything-v2-small",
-                filename="onnx/model.onnx",
+            self.depth_session = _cpu_session(
+                _model_file("onnx-community/depth-anything-v2-small", "onnx/model.onnx")
             )
-            self.depth_session = ort.InferenceSession(model, providers=["CPUExecutionProvider"])
         input_name = self.depth_session.get_inputs()[0].name
         resized = pil_rgb.resize((518, 518), Image.Resampling.BICUBIC)
         tensor = np.asarray(resized, dtype=np.float32) / 255.0
@@ -94,7 +103,7 @@ class DepthToMeshPipeline:
 
     def compile_mesh(
         self,
-        image_path: str,
+        image_path: str | Image.Image,
         grid_size: int = 200,
         depth_scale: float = 0.40,
         isolate_subject: bool = True,
@@ -103,22 +112,23 @@ class DepthToMeshPipeline:
         progress=None,
     ) -> dict:
         # 1. Normalize ANY input (.png, .webp, 16-bit, palette, RGBA) into a clean high-res RGB JPEG
-        with Image.open(image_path) as pil_in:
-            pil_rgba = pil_in.convert("RGBA")
+        if isinstance(image_path, Image.Image):
+            pil_rgba = image_path if image_path.mode == "RGBA" else image_path.convert("RGBA")
+        else:
+            with Image.open(image_path) as pil_in:
+                pil_rgba = pil_in.convert("RGBA")
 
         full_w, full_h = pil_rgba.size
-        rgba_arr = np.asarray(pil_rgba, dtype=np.uint8)
-        alpha_raw = rgba_arr[:, :, 3].astype(np.float32) / 255.0
-        has_native_alpha = bool(alpha_raw.min() < 0.98)
-
-        # Composite onto neutral gray and round-trip through JPEG (quality=95)
-        rgb_float = rgba_arr[:, :, :3].astype(np.float32)
-        comp_rgb = (
-            rgb_float * alpha_raw[..., None] + 128.0 * (1.0 - alpha_raw[..., None])
-        ).astype(np.uint8)
+        alpha = pil_rgba.getchannel("A")
+        has_native_alpha = alpha.getextrema()[0] < 250
+        background = Image.new("RGB", pil_rgba.size, (128, 128, 128))
+        background.paste(pil_rgba, mask=alpha)
 
         jpg_buf = io.BytesIO()
-        Image.fromarray(comp_rgb, mode="RGB").save(jpg_buf, format="JPEG", quality=95)
+        background.save(jpg_buf, format="JPEG", quality=95)
+        background.close()
+        if pil_rgba is not image_path:
+            pil_rgba.close()
         jpg_buf.seek(0)
         pil_full_rgb = Image.open(jpg_buf).convert("RGB")
 
@@ -135,13 +145,13 @@ class DepthToMeshPipeline:
         if not isolate_subject:
             mask_work = np.ones((wh, ww), dtype=np.float32)
         elif has_native_alpha:
-            alpha_pil = Image.fromarray((alpha_raw * 255).astype(np.uint8), mode="L")
-            alpha_pil = alpha_pil.resize((ww, wh), Image.Resampling.BILINEAR).filter(
+            alpha_pil = alpha.resize((ww, wh), Image.Resampling.BILINEAR).filter(
                 ImageFilter.GaussianBlur(radius=1.0)
             )
             mask_work = np.asarray(alpha_pil, dtype=np.float32) / 255.0
         else:
             mask_work = self.predict_mask(pil_work, seg_model=seg_model)
+        alpha.close()
 
         # 3. Compute tight bounding box on proxy -> crop full-res JPEG texture
         if isolate_subject:

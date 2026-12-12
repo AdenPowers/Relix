@@ -42,11 +42,8 @@ const fragment=`#version 300 es
 precision highp float;
 in vec3 N;in vec3 P;in vec2 UV;in vec3 surfaceColor;in float flow;out vec4 color;
 uniform float time;uniform sampler2D skin;uniform bool hasSkin;uniform bool directTexture;uniform bool liquidTexture;uniform bool spinning;uniform float roundness;uniform vec3 tint;uniform vec2 tile;
-uniform float cutoff;uniform float wave;uniform int side;uniform vec2 resolution;uniform float meshOpacity;
+uniform float wave;
 void main(){
- float y=P.y;
- if(side==1&&y<cutoff)discard;
- if(side==2&&y>=cutoff)discard;
  if(directTexture){
   vec4 pixel=texture(skin,UV);
   if(liquidTexture){
@@ -66,15 +63,19 @@ void main(){
     pixel.rgb*=mix(1.,ripple+glint*.24,amount);
    }
   }else if(pixel.a<.05)discard;
-  float light=.56+.37*abs(normalize(N).z);
-  color=vec4(mix(pixel.rgb,vec3(light),roundness),mix(pixel.a,1.,roundness)*meshOpacity);
+  vec3 rounded=normalize(N);
+  vec3 light=normalize(vec3(-.35,.55,1.));
+  vec3 look=normalize(vec3(0.,0.,6.4)-P);
+  float highlight=pow(max(dot(rounded,normalize(light+look)),0.),46.);
+  float illumination=.48+.38*max(dot(rounded,light),0.)+.08*max(dot(rounded,normalize(vec3(1.8,-.6,2.8))),0.)+.10*highlight;
+  color=vec4(mix(pixel.rgb,vec3(illumination),roundness),mix(pixel.a,1.,roundness));
   return;
  }
  float motion=time*2.;vec2 uv=UV+vec2(sin(UV.y*18.+motion*2.4)*.0014+sin((UV.x+UV.y)*31.-motion*1.8)*.0007,-motion*.006+sin(UV.x*14.+motion*1.6)*.001);
- if(hasSkin&&roundness==0.){color=vec4(texture(skin,uv/tile).rgb*tint,meshOpacity);return;}
+ if(hasSkin&&roundness==0.){color=vec4(texture(skin,uv/tile).rgb*tint,1.);return;}
  float a=sin(UV.y*28.+time*3.2),b=sin(UV.x*24.-time*2.8),c=sin((UV.x+UV.y)*19.+time*2.1);
  vec3 n=normalize(N+vec3(a*.003+c*.001,b*.003-c*.001,c*.001));
- if(spinning){
+ if(spinning||roundness>0.){
   if(dot(n,P)<0.)n=-n;
  }else if(!gl_FrontFacing)n=-n;
  vec3 l=normalize(vec3(-.35,.55,1.)),view=normalize(vec3(0.,0.,6.4)-P);
@@ -82,7 +83,7 @@ void main(){
  float fill=max(dot(n,normalize(vec3(1.8,-.6,2.8))),0.);
  vec3 base=mix(tint*surfaceColor,vec3(1.),roundness)*(.48+.38*diffuse+.08*fill)+vec3(spec*.10);
  float band=exp(-pow((P.y-wave)/.09,2.));
- color=vec4(base+vec3(band*.035),meshOpacity);
+ color=vec4(base+vec3(band*.035),1.);
 }`;
 function program(v,f){
  function shader(type,source){const s=gl.createShader(type);gl.shaderSource(s,source);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));return s;}
@@ -90,7 +91,7 @@ function program(v,f){
 }
 try{
 const prog=program(vertex,fragment);
-const locations={};for(const n of ['time','wave','blob','thinking','matrix','rotation','skin','hasSkin','tint','tile','cutoff','side','resolution','geometryScale','meshOpacity','meshOffset','directTexture','liquidTexture','spinning','roundness','roundSize','shapeTime'])locations[n]=gl.getUniformLocation(prog,n);
+const locations={};for(const n of ['time','wave','blob','thinking','matrix','rotation','skin','hasSkin','tint','tile','geometryScale','meshOffset','directTexture','liquidTexture','spinning','roundness','roundSize','shapeTime'])locations[n]=gl.getUniformLocation(prog,n);
 function typed(s,type){if(Uint8Array.fromBase64){const b=Uint8Array.fromBase64(s);return new type(b.buffer,b.byteOffset,b.byteLength/type.BYTES_PER_ELEMENT);}const b=atob(s),bytes=new Uint8Array(b.length);for(let i=0;i<b.length;i++)bytes[i]=b.charCodeAt(i);return new type(bytes.buffer);}
 function bounds(positions){
  let radius=0,height=0;
@@ -156,8 +157,9 @@ let current=null,next=null,transition=0,active=true,thinking=false,skinVersion=0
 gl.bindTexture(gl.TEXTURE_2D,skinTexture);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array([255,255,255,255]));
 gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
 window.meshTransitioning=false;
-window.setMesh=data=>{
- const m=scene(data);
+window.shownScene=0;
+window.setMesh=(data,token=0)=>{
+ const m=scene(data);m.token=token;
  if(!current){current=m;window.meshTransitioning=false;return;}
  if(m.loadingSpin){
   const [radius,height]=current.bounds;
@@ -173,7 +175,7 @@ window.setMesh=data=>{
 };
 // Keep every pipeline phase visible even if inference completes faster than the sweep.
 let presentation=Promise.resolve(), presented=0;
-window.presentScene=data=>{
+window.presentScene=(data,token)=>{
  presentation=presentation.then(async()=>{
   if(window.meshTransitioning){
    await new Promise(resolve=>{
@@ -184,14 +186,14 @@ window.presentScene=data=>{
   for(const part of data.parts??[data]){
    if(part.texture)part.textureHandle=await textureFor(part.texture);
   }
-  if(data.planar)rx=ry=0;
-  window.setMesh(data);presented++;
+  window.setMesh(data,token);presented++;
  }).catch(error=>{window.rendererError=error.message;});
 };
 window.setThinking=value=>{thinking=!!value;};
 window.setActive=value=>{active=value;};
 const spinnerSeconds = .94;
-const handoffSeconds = .17;
+const handoffSeconds = .20;
+const recolorSeconds = .42;
 const loadingTurnMs = 350;
 const neutralScale = [1, 1, 1];
 const white = [1, 1, 1];
@@ -212,7 +214,7 @@ window.renderState=()=>{
  const spin=next?.loadingSpin?next:current;
  return {active,thinking,loadingYaw:loadingAngle(spin,now),title:current?.title,
   blob:current?.blob,count:current?.count,transitioning:window.meshTransitioning,
-  presented,renderError:window.rendererError,transitionKind:next?(next.loadingSpin?"morph":"sweep"):null,
+  presented,renderError:window.rendererError,transitionKind:next?(next.loadingSpin||current?.loadingSpin?"morph":"blend"):null,
   width:canvas.width,height:canvas.height,error:gl.getError()};
 };
 window.setColor=hex=>{tint=[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)/255);};
@@ -221,8 +223,8 @@ window.setSkin=url=>{
  const image=new Image();image.onload=()=>{if(version!==skinVersion)return;gl.bindTexture(gl.TEXTURE_2D,skinTexture);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,image);gl.generateMipmap(gl.TEXTURE_2D);tile=[current?.blob ? .72 : .55,(current?.blob ? .72 : .55)*image.height/image.width];hasSkin=true;};image.src=url;
 };
 let last=0,start=performance.now();
-function draw(m,time,side,cutoff,wave=-10,morph=null){
- if(!m)return;if(m.parts){m.parts.forEach(part=>draw(part,time,side,cutoff,wave,morph));return;}gl.useProgram(prog);gl.bindVertexArray(m.vao);gl.uniform1f(locations.time,time);gl.uniform1f(locations.wave,wave);gl.uniform1i(locations.blob,m.blob?1:0);gl.uniform1i(locations.thinking,thinking&&!next?1:0);
+function draw(m,time,wave=-10,morph=null){
+ if(!m)return;if(m.parts){m.parts.forEach(part=>draw(part,time,wave,morph));return;}gl.useProgram(prog);gl.bindVertexArray(m.vao);gl.uniform1f(locations.time,time);gl.uniform1f(locations.wave,wave);gl.uniform1i(locations.blob,m.blob?1:0);gl.uniform1i(locations.thinking,thinking&&!next?1:0);
  const yaw = m.planar ? 0 : ry + loadingAngle(m, start + time * 1000);
  const pitch = m.planar ? 0 : rx + (m.loadingSpin ? -.17*(1-(morph?.roundness??0)) : 0);
  const cx=Math.cos(pitch),sx=Math.sin(pitch),cy=Math.cos(yaw),sy=Math.sin(yaw);
@@ -234,49 +236,155 @@ function draw(m,time,side,cutoff,wave=-10,morph=null){
  gl.uniform1f(locations.roundness,morph?.roundness??0);
  gl.uniform3fv(locations.roundSize,morph?.size??neutralScale);
  gl.uniform1f(locations.shapeTime,morph?.shapeTime??time);
- gl.uniform3fv(locations.meshOffset,m.offset??[0,0,0]);gl.uniform1f(locations.meshOpacity,morph?.opacity??1);
- gl.uniform3fv(locations.tint,m.loadingSpin?white:(m.tint??tint));gl.uniform2fv(locations.tile,m.blob?tile:[.55,tile[1]*.55/.72]);gl.uniform1i(locations.hasSkin,hasSkin&&!m.loadingSpin?1:0);gl.uniform1i(locations.skin,0);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,m.texture??skinTexture);gl.uniform1i(locations.directTexture,!!m.texture);gl.uniform1i(locations.liquidTexture,m.liquid);gl.uniform1i(locations.spinning,!!m.loadingSpin);gl.uniform1f(locations.cutoff,cutoff);gl.uniform1i(locations.side,side);gl.uniform2f(locations.resolution,canvas.width,canvas.height);
+ gl.uniform3fv(locations.meshOffset,m.offset??[0,0,0]);
+ gl.uniform3fv(locations.tint,m.loadingSpin?white:(m.tint??tint));gl.uniform2fv(locations.tile,m.blob?tile:[.55,tile[1]*.55/.72]);gl.uniform1i(locations.hasSkin,hasSkin&&!m.loadingSpin?1:0);gl.uniform1i(locations.skin,0);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,m.texture??skinTexture);gl.uniform1i(locations.directTexture,!!m.texture);gl.uniform1i(locations.liquidTexture,m.liquid);gl.uniform1i(locations.spinning,!!m.loadingSpin);
  gl.drawElements(gl.TRIANGLES,m.count,gl.UNSIGNED_INT,0);
+}
+// Resolve each full surface with its own depth buffer before blending.
+const transitionProgram=program(`#version 300 es
+out vec2 uv;
+void main(){
+ vec2 corner=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));
+ uv=corner;
+ gl_Position=vec4(corner*2.-1.,0.,1.);
+}`,`#version 300 es
+precision highp float;
+in vec2 uv;out vec4 color;
+uniform sampler2D first;uniform sampler2D second;uniform float amount;
+void main(){
+ vec4 a=texture(first,uv),b=texture(second,uv);
+ color=mix(vec4(a.rgb*a.a,a.a),vec4(b.rgb*b.a,b.a),amount);
+}`);
+const firstLayer=gl.getUniformLocation(transitionProgram,"first");
+const secondLayer=gl.getUniformLocation(transitionProgram,"second");
+const blendAmount=gl.getUniformLocation(transitionProgram,"amount");
+let layers=[],layerWidth=0,layerHeight=0,lastBlend=0;
+function releaseLayers(){
+ for(const layer of layers){
+  gl.deleteFramebuffer(layer.frame);
+  gl.deleteTexture(layer.color);
+  gl.deleteRenderbuffer(layer.depth);
+ }
+ layers=[];
+}
+function prepareLayers(){
+ const width=canvas.width,height=canvas.height;
+ if(layers.length&&width===layerWidth&&height===layerHeight)return;
+ releaseLayers();
+ layerWidth=width;layerHeight=height;
+ for(let i=0;i<2;i++){
+  const frame=gl.createFramebuffer(),color=gl.createTexture(),depth=gl.createRenderbuffer();
+  layers.push({frame,color,depth});
+  gl.bindFramebuffer(gl.FRAMEBUFFER,frame);
+  gl.bindTexture(gl.TEXTURE_2D,color);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,width,height,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,color,0);
+  gl.bindRenderbuffer(gl.RENDERBUFFER,depth);
+  gl.renderbufferStorage(gl.RENDERBUFFER,gl.DEPTH_COMPONENT16,width,height);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,depth);
+  if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE){
+   gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+   releaseLayers();
+   throw Error("The preview could not allocate a transition surface.");
+  }
+ }
+}
+function blendScenes(time,amount,wave=-10,morph=null){
+ lastBlend=performance.now();
+ prepareLayers();
+ for(let i=0;i<2;i++){
+  gl.bindFramebuffer(gl.FRAMEBUFFER,layers[i].frame);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  draw(i===0?current:next,time,wave,morph);
+ }
+ gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+ gl.disable(gl.DEPTH_TEST);
+ gl.useProgram(transitionProgram);
+ gl.bindVertexArray(null);
+ for(let i=0;i<2;i++){
+  gl.activeTexture(gl.TEXTURE0+i);
+  gl.bindTexture(gl.TEXTURE_2D,layers[i].color);
+ }
+ gl.uniform1i(firstLayer,0);
+ gl.uniform1i(secondLayer,1);
+ gl.uniform1f(blendAmount,amount);
+ gl.drawArrays(gl.TRIANGLES,0,3);
+ gl.activeTexture(gl.TEXTURE0);
+}
+function advance(){
+ dispose(current);current=next;next=null;window.meshTransitioning=false;
+ if(current.planar)rx=ry=0;
+}
+function loadingTransition(time,elapsed){
+ const morph={size:next.roundSize,shapeTime:time};
+ if(elapsed<next.sourceSeconds){
+  const overlapStart=next.sourceSeconds-handoffSeconds;
+  if(elapsed>=overlapStart){
+   blendScenes(time,ease(clamp((elapsed-overlapStart)/handoffSeconds)),-10,{...morph,roundness:1});
+  }else{
+   draw(current,time,-10,{...morph,roundness:ease(clamp(elapsed/overlapStart))});
+  }
+ }else{
+  const progress=clamp((elapsed-next.sourceSeconds)/spinnerSeconds);
+  draw(next,time,-10,{...morph,roundness:1-ease(progress)});
+ }
+}
+function revealRelic(time,elapsed){
+ // A flat image has no rear geometry to fold. Reveal it over the entire viewport.
+ if(next.planar){
+  blendScenes(time,ease(clamp(elapsed/.84)));
+  return .84;
+ }
+ const morph={size:current.roundSize??neutralScale,shapeTime:time};
+ if(elapsed<recolorSeconds){
+  draw(current,time,-10,{...morph,roundness:ease(clamp(elapsed/recolorSeconds))});
+ }else if(elapsed<recolorSeconds+handoffSeconds){
+  blendScenes(time,ease(clamp((elapsed-recolorSeconds)/handoffSeconds)),-10,{...morph,roundness:1});
+ }else{
+  const unfold=clamp((elapsed-recolorSeconds-handoffSeconds)/recolorSeconds);
+  draw(next,time,-10,{...morph,roundness:1-ease(unfold)});
+ }
+ return recolorSeconds*2+handoffSeconds;
 }
 function frame(now){
  requestAnimationFrame(frame);if(!active||now-last<15)return;last=now;
- const dpr=Math.min(window.devicePixelRatio||1,1.5),w=Math.round(canvas.clientWidth*dpr),h=Math.round(canvas.clientHeight*dpr);if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}gl.viewport(0,0,w,h);
+ const width=canvas.clientWidth,height=canvas.clientHeight;
+ if(!width||!height)return;
+ const dpr=Math.min(window.devicePixelRatio||1,1.5,Math.sqrt(2500000/(width*height)));
+ const w=Math.round(width*dpr),h=Math.round(height*dpr);
+ if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
+ gl.viewport(0,0,w,h);
  gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.enable(gl.DEPTH_TEST);gl.disable(gl.BLEND);
- const time=(now-start)/1000;let line=-1;
- if(next){
-  const elapsed=(now-transition)/1000;
-  if(next.loadingSpin && elapsed<next.sourceSeconds+spinnerSeconds){
-   const morph={size:next.roundSize,shapeTime:time};
-   if(elapsed<next.sourceSeconds){
-    const overlapStart=next.sourceSeconds-handoffSeconds;
-    const roundness=ease(clamp(elapsed/overlapStart));
-    if(elapsed>=overlapStart){
-     // Both meshes coincide on the rounded surface during the topology change.
-     const handoff=ease(clamp((elapsed-overlapStart)/handoffSeconds));
-     gl.enable(gl.BLEND);
-     gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
-     draw(next,time,0,1,-10,{...morph,roundness:1});
-     gl.disable(gl.DEPTH_TEST);
-     draw(current,time,0,1,-10,{...morph,roundness:1,opacity:1-handoff});
-     gl.enable(gl.DEPTH_TEST);gl.disable(gl.BLEND);
-    }else{
-     draw(current,time,0,1,-10,{...morph,roundness});
-    }
+ const time=(now-start)/1000;
+ try{
+  if(next){
+   const elapsed=(now-transition)/1000;
+   let done;
+   if(next.loadingSpin){
+    done=elapsed>=next.sourceSeconds+spinnerSeconds;
+    if(!done)loadingTransition(time,elapsed);
+   }else if(current.loadingSpin){
+    done=elapsed>=revealRelic(time,elapsed);
    }else{
-    // The same visible surface reshapes and picks up spin continuously.
-    const progress=clamp((elapsed-next.sourceSeconds)/spinnerSeconds);
-    draw(next,time,0,1,-10,{...morph,roundness:1-ease(progress)});
+    done=elapsed>=1.25;
+    if(!done)blendScenes(time,ease(clamp((elapsed-.20)/.95)),1.35-2.7*clamp(elapsed/1.25));
    }
+   if(done){advance();gl.enable(gl.DEPTH_TEST);draw(current,time);}
+  }else{
+   if(layers.length&&now-lastBlend>1000)releaseLayers();
+   const wave=thinking&&current&&!current.loadingSpin?1.35-2.7*((time%1.6)/1.6):-10;
+   draw(current,time,wave);
   }
-  else if(next.loadingSpin){dispose(current);current=next;next=null;window.meshTransitioning=false;draw(current,time,0,1);}
-  else if(elapsed<.7){line=1.35-(elapsed/.7)*2.7;draw(current,time,0,1,line);}
-  else if(elapsed<1.6){line=-1.35+((elapsed-.7)/.9)*2.7;draw(current,time,1,line,line);draw(next,time,2,line,line);}
-  else{dispose(current);current=next;next=null;window.meshTransitioning=false;draw(current,time,0,1);}
- }else if(thinking && current && !current.loadingSpin){
-  const fraction=(time%1.6)/1.6;
-  draw(current,time,0,1,1.35-2.7*fraction);
- }else draw(current,time,0,1);
-
+  if(!next&&current)window.shownScene=current.token;
+ }catch(error){
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  window.rendererError=error.message;
+  active=false;
+ }
 }
 let drag=null;canvas.onpointerdown=e=>{drag=[e.clientX,e.clientY];canvas.setPointerCapture(e.pointerId);canvas.style.cursor='grabbing';};
 canvas.onpointermove=e=>{if(!drag)return;ry+=(e.clientX-drag[0])*.008;rx+=(e.clientY-drag[1])*.008;drag=[e.clientX,e.clientY];};canvas.onpointerup=()=>{drag=null;canvas.style.cursor='grab';};

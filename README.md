@@ -18,6 +18,7 @@ In GitHub Codespaces, run the same command in the repository terminal. On the fi
 
 - **Search** opens the bundled Relic catalog. Select an item to view its mesh or cached image when one is available.
 - **Create** opens the image workflow. Use **+** to attach an image. Its thumbnail appears in the composer and clears on send. You can adjust the depth and mask threshold sliders with **⚙** and press **→** to create. The text field is reserved for a future image generator.
+- While Relix is working, the send arrow becomes a white **Stop** button. Closing the window also stops the current job. Relix times out a stalled job and cleans up its temporary files.
 - The liquid sweep shows the input, isolation, depth map, and final mesh in order. Use **✎** to review the phase images and **↓** to save the GLB.
 - Drag to orbit and Control-scroll to zoom. In the preview, the animated liquid continues from the created mesh’s edge and uses its image texture. Download saves the textured mesh from the original pipeline.
 

@@ -1,10 +1,11 @@
 """Relix runs in a native window, with a local renderer and image pipeline."""
 import base64
 import gzip
-from hashlib import sha256
 from io import BytesIO
 import json
 import os
+from shutil import copyfile
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -13,9 +14,9 @@ if __name__ == "__main__":
 
     start()
 
-from PIL import Image
-from PySide6.QtCore import QByteArray, QObject, QRectF, QSize, QRunnable, QThreadPool, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPixmap
+from PIL import Image, ImageOps
+from PySide6.QtCore import QByteArray, QObject, QProcess, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPalette, QPixmap, QShortcut
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWebEngineCore import QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -25,12 +26,10 @@ from PySide6.QtWidgets import (
     QPushButton, QScrollArea, QSlider, QVBoxLayout, QWidget,
 )
 
-from relix_preview import ROOT, blob_mesh, glb_scene, image_payload, open_image
-from atherium.catalog import Catalog, SEED_SUFFIXES
+from relix_preview import ROOT, blob_mesh
 
 RENDERER = ROOT / "Relix" / "src" / "atherium" / "renderer.html"
 LOADING_MESH = ROOT / "Relix" / "assets" / "white-hole.mesh.json.gz"
-PRODUCT_IMAGES = ROOT / "Relix" / "library" / "images"
 STYLES = """
 QWidget { color: #f1f1f1; font-size: 14px; }
 QMainWindow, QWidget#relixPanel { background: #000; }
@@ -71,6 +70,7 @@ ICON_PATHS = {
     "search": '<circle cx="10.5" cy="10.5" r="5.7"/><path d="m15 15 4.8 4.8"/>',
     "add": '<path d="M12 5v14M5 12h14"/>',
     "chevron": '<path d="m5 15 7-6 7 6"/>',
+    "stop": '<circle cx="12" cy="12" r="12" fill="#fff" stroke="none"/><rect x="8.3" y="8.3" width="7.4" height="7.4" rx="1" fill="#000" stroke="none"/>',
     "send": '<path d="M12 19.4V4.6m-5.6 5.8L12 4.6l5.6 5.8"/>',
     "gear": '<path d="m10.5 3-.7 2.6-1.7.8-2.4-1.2-2 2 1.2 2.4-.8 1.7-2.6.7v2.7l2.6.7.8 1.7-1.2 2.4 2 2 2.4-1.2 1.7.8.7 2.6h2.8l.7-2.6 1.7-.8 2.4 1.2 2-2-1.2-2.4.8-1.7 2.6-.7V12l-2.6-.7-.8-1.7 1.2-2.4-2-2-2.4 1.2-1.7-.8-.7-2.6z" transform="translate(1.2 0) scale(.9)"/><circle cx="12" cy="12" r="3.1"/>',
 }
@@ -88,74 +88,179 @@ def panel_icon(name):
     return QIcon(pixels)
 
 
-class TaskSignals(QObject):
-    phase = Signal(str, object, object)
-    done = Signal(object)
+class Task(QObject):
+    phase = Signal(object)
+    completed = Signal(object)
     failed = Signal(str)
 
+    def __init__(self, job, parent):
+        super().__init__(parent)
+        self.directory = TemporaryDirectory(prefix="relix-job-")
+        self.folder = Path(self.directory.name)
+        self.request = self.folder / "job.json"
+        self.request.write_text(json.dumps(job), encoding="utf-8")
+        self.result = None
+        self.error = ""
+        self.cancelled = False
+        self.process = QProcess(self)
+        self.process.readyReadStandardOutput.connect(self.read_events)
+        self.process.readyReadStandardError.connect(self.process.readAllStandardError)
+        self.process.finished.connect(self.finished)
+        self.process.errorOccurred.connect(self.process_error)
 
-class Task(QRunnable):
-    def __init__(self, function):
-        super().__init__()
-        self.function = function
-        self.signals = TaskSignals()
+    def start(self):
+        self.process.start(sys.executable, ["-E", "-s", str(ROOT / "relix_worker.py"), str(self.request)])
 
-    def run(self):
+    def read_events(self):
+        while self.process.canReadLine():
+            line = bytes(self.process.readLine())
+            if self.cancelled:
+                continue
+            try:
+                event = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if "phase" in event:
+                self.phase.emit(event)
+            elif "result" in event:
+                self.result = event["result"]
+            elif "error" in event:
+                self.error = event["error"]
+
+    def finished(self, code, _status):
+        self.read_events()
         try:
-            result = self.function(self.signals.phase.emit)
-        except Exception as error:
-            self.signals.failed.emit(str(error))
-        else:
-            self.signals.done.emit(result)
+            if not self.cancelled:
+                if code == 0 and self.result is not None:
+                    self.completed.emit(self.result)
+                else:
+                    self.failed.emit(self.error or "The background task stopped. Try again.")
+        finally:
+            self.cleanup()
+
+    def process_error(self, error):
+        if error == QProcess.FailedToStart:
+            try:
+                if not self.cancelled:
+                    self.failed.emit(self.process.errorString())
+            finally:
+                self.cleanup()
+
+    def cancel(self, closing=False):
+        self.cancelled = True
+        if self.process.state() != QProcess.NotRunning:
+            self.process.kill()
+            if closing:
+                self.process.waitForFinished(200)
+
+    def cleanup(self):
+        self.directory.cleanup()
+        self.deleteLater()
 
 
 class Preview(QWebEngineView):
     failed = Signal(str)
+    shown = Signal(int)
 
     def __init__(self):
         super().__init__()
         self.ready = False
         self.pending = []
         self.probes = 0
+        self.generation = 0
+        self.sequence = 0
+        self.waiting = None
+        self.show_timer = QTimer(self)
+        self.show_timer.setSingleShot(True)
+        self.show_timer.timeout.connect(self.check_shown)
         self.settings().setAttribute(QWebEngineSettings.LocalContentCanAccessRemoteUrls, False)
         self.settings().setAttribute(QWebEngineSettings.LocalContentCanAccessFileUrls, False)
         self.page().setBackgroundColor(QColor("#000000"))
         self.setContextMenuPolicy(Qt.NoContextMenu)
         self.loadFinished.connect(self._loaded)
-        self.renderProcessTerminated.connect(lambda *_: self.failed.emit("The preview renderer stopped."))
+        self.renderProcessTerminated.connect(lambda *_: self.fail("The preview renderer stopped."))
         self.load(QUrl.fromLocalFile(str(RENDERER)))
 
     def _loaded(self, ok):
         if ok:
             self._probe()
         else:
-            self.failed.emit("Relix could not open its local renderer.")
+            self.fail("Relix could not open its local renderer.")
 
     def _probe(self):
+        generation = self.generation
         self.page().runJavaScript(
             "JSON.stringify({ready:!!window.rendererReady,error:window.rendererError||''})",
-            self._check,
+            lambda value: self._check(generation, value),
         )
 
-    def _check(self, value):
+    def _check(self, generation, value):
+        if generation != self.generation:
+            return
         status = json.loads(value) if value else {}
         if status.get("ready"):
             self.ready = True
-            self.send(blob_mesh().payload())
-            for payload in self.pending:
-                self.send(payload)
+            self.page().runJavaScript("window.setMesh(" + json.dumps(blob_mesh().payload()) + ")")
+            for token, scene in self.pending:
+                self.present(token, scene)
             self.pending.clear()
         elif status.get("error") or self.probes >= 20:
-            self.failed.emit(status.get("error") or "The preview needs a working WebGL 2 graphics context.")
+            self.fail(status.get("error") or "The preview needs a working WebGL 2 graphics context.")
         else:
             self.probes += 1
             QTimer.singleShot(100, self._probe)
 
+    def fail(self, message):
+        self.ready = False
+        self.failed.emit(message)
+
+    def reset(self):
+        self.generation += 1
+        self.pending.clear()
+        self.waiting = None
+        self.show_timer.stop()
+        self.ready = False
+        self.probes = 0
+        self.reload()
+
     def send(self, payload):
+        return self.send_json(json.dumps(payload, separators=(",", ":")))
+
+    def send_json(self, scene):
+        self.sequence += 1
+        token = self.sequence
         if self.ready:
-            self.page().runJavaScript("window.presentScene(" + json.dumps(payload, separators=(",", ":")) + ")")
+            self.present(token, scene)
         else:
-            self.pending.append(payload)
+            self.pending.append((token, scene))
+        return token
+
+    def present(self, token, scene):
+        self.page().runJavaScript(f"window.presentScene({scene},{token})")
+
+    def watch(self, token):
+        self.waiting = token
+        self.show_timer.start(100)
+
+    def check_shown(self):
+        token = self.waiting
+        if token is not None:
+            self.page().runJavaScript(
+                "JSON.stringify({shown:window.shownScene ?? 0,error:window.rendererError||''})",
+                lambda value: self.show_checked(token, value),
+            )
+
+    def show_checked(self, token, value):
+        if token != self.waiting:
+            return
+        state = json.loads(value) if value else {}
+        if state.get("error"):
+            self.fail(state["error"])
+        elif state.get("shown", 0) >= token:
+            self.waiting = None
+            self.shown.emit(token)
+        else:
+            self.show_timer.start(100)
 
 
 class RelixWindow(QMainWindow):
@@ -167,12 +272,13 @@ class RelixWindow(QMainWindow):
         self.mode = "Search"
         self.attachment = None
         self.glb = None
+        self.export_folder = None
         self.frames = {}
-        self.loading_relic = False
-        self.pipeline = None
         self.task = None
-        self.cache = TemporaryDirectory(prefix="relix-catalog-")
-        self.catalog = None
+        self.rendering = None
+        self.deadline = QTimer(self)
+        self.deadline.setSingleShot(True)
+        self.deadline.timeout.connect(self.task_timed_out)
 
         main = QWidget(objectName="relixPanel")
         self.setCentralWidget(main)
@@ -214,7 +320,8 @@ class RelixWindow(QMainWindow):
 
         self.status = QLabel(objectName="status", wordWrap=True)
         self.status.hide()
-        self.preview.failed.connect(self.set_status)
+        self.preview.failed.connect(self.preview_error)
+        self.preview.shown.connect(self.render_finished)
         footer.addWidget(self.status)
         self.mode_button = self.icon_button("chevron", "Choose Search or Create")
         menu = QMenu(self.mode_button)
@@ -244,11 +351,14 @@ class RelixWindow(QMainWindow):
         palette = self.input.palette()
         palette.setColor(QPalette.PlaceholderText, QColor("#9c9c9e"))
         self.input.setPalette(palette)
-        self.input.returnPressed.connect(self.submit)
+        self.input.returnPressed.connect(self.send_from_input)
         composer.addWidget(self.input, 1)
         self.settings_button = self.icon_button("gear", "Depth and isolation settings", self.show_settings)
         composer.addWidget(self.settings_button)
         self.send = self.icon_button("send", "Search Relics", self.submit)
+        self.send_icon = self.send.icon()
+        self.stop_icon = panel_icon("stop")
+        QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self.cancel_task)
         composer.addWidget(self.send)
         footer.addWidget(shell)
         layout.addLayout(footer)
@@ -287,12 +397,22 @@ class RelixWindow(QMainWindow):
         self.search_icon.setVisible(not creating)
         self.add.setVisible(creating)
         self.attachment_preview.setVisible(creating and self.attachment is not None)
-        self.send.setAccessibleName("Create 3D asset" if creating else "Search Relics")
         self.results.setVisible(not creating and self.results.count() > 0)
         self.update_send()
 
+    def busy(self):
+        return self.task is not None or self.rendering is not None
+
     def update_send(self):
-        self.send.setEnabled(self.task is None and (self.mode == "Search" or self.attachment is not None))
+        busy = self.busy()
+        name = ("Stop current task" if busy else
+                "Create 3D asset" if self.mode == "Create" else "Search Relics")
+        self.send.setIcon(self.stop_icon if busy else self.send_icon)
+        self.send.setIconSize(QSize(30, 30) if busy else QSize(20, 20))
+        self.send.setAccessibleName(name)
+        self.send.setToolTip(name + " (Esc)" if busy else name)
+        self.send.setEnabled(busy or self.mode == "Search" or self.attachment is not None)
+        self.add.setEnabled(not busy)
 
     def show_info(self):
         QMessageBox.information(self, "Relix", "Drag to orbit. Control-scroll to zoom. "
@@ -306,18 +426,19 @@ class RelixWindow(QMainWindow):
 
     def attach_image(self, path):
         try:
-            image = open_image(path)
+            with Image.open(path) as image:
+                image.draft("RGB", (88, 88))
+                image.thumbnail((88, 88), Image.Resampling.LANCZOS)
+                thumbnail = ImageOps.exif_transpose(image).convert("RGBA")
         except (OSError, ValueError, Image.DecompressionBombError) as error:
             self.set_status(f"Could not open {path.name}: {error}")
             return
-        thumbnail = image.copy()
-        thumbnail.thumbnail((88, 88), Image.Resampling.LANCZOS)
         with BytesIO() as buffer:
             thumbnail.save(buffer, format="PNG")
             pixmap = QPixmap()
             pixmap.loadFromData(buffer.getvalue(), "PNG")
         pixmap.setDevicePixelRatio(2)
-        self.attachment = (path, image)
+        self.attachment = path
         self.attachment_preview.setPixmap(pixmap)
         self.attachment_preview.setToolTip(path.name)
         self.attachment_preview.setAccessibleName(f"Attached image {path.name}")
@@ -369,39 +490,78 @@ class RelixWindow(QMainWindow):
         layout.addWidget(value)
         return slider, row
 
+    def send_from_input(self):
+        if not self.busy():
+            self.submit()
+
     def submit(self):
-        if self.task is not None:
-            return
-        if self.mode == "Search":
+        if self.busy():
+            self.cancel_task()
+        elif self.mode == "Search":
             self.search_relics()
         elif self.attachment is not None:
             self.create_asset()
 
-    def start(self, function, finished):
-        self.task = Task(function)
-        self.task.signals.phase.connect(self.show_phase)
-        self.task.signals.done.connect(self.idle)
-        self.task.signals.done.connect(finished)
-        self.task.signals.failed.connect(self.report_error)
+    def start(self, job, finished, timeout):
+        try:
+            task = Task(job, self)
+        except OSError as error:
+            self.set_status(str(error))
+            return
+        self.task = task
+        task.phase.connect(lambda event: self.show_phase(task, event))
+        task.completed.connect(lambda result: self.task_finished(task, result, finished))
+        task.failed.connect(lambda error: self.task_failed(task, error))
+        self.deadline.start(timeout)
         self.update_send()
-        self.add.setEnabled(False)
-        QThreadPool.globalInstance().start(self.task)
+        task.start()
 
-    def idle(self, *_):
+    def task_finished(self, task, result, finished):
+        if task is not self.task:
+            return
+        self.deadline.stop()
         self.task = None
-        self.add.setEnabled(True)
+        try:
+            finished(task.folder, result)
+        except (OSError, ValueError) as error:
+            self.set_status(str(error))
         self.update_send()
 
-    def report_error(self, error):
-        self.idle()
-        if self.loading_relic:
-            self.loading_relic = False
-            self.preview.send(blob_mesh().payload())
-        self.set_status(error)
+    def task_failed(self, task, error):
+        if task is self.task:
+            self.abort_task(error)
+
+    def task_timed_out(self):
+        if self.rendering is not None:
+            self.abort_task("The preview took too long. Try again.")
+        else:
+            self.abort_task("The task took too long and was stopped. Try again.")
+
+    def preview_error(self, error):
+        if self.busy():
+            self.abort_task(error)
+        else:
+            self.set_status(error)
+
+    def cancel_task(self):
+        if self.busy():
+            self.abort_task("Stopped.")
+
+    def abort_task(self, message, *, closing=False):
+        self.deadline.stop()
+        task, self.task = self.task, None
+        rendering, self.rendering = self.rendering, None
+        if task is not None:
+            task.cancel(closing)
+        if rendering is not None and rendering[2]:
+            self.clear_export()
+        if not closing:
+            self.preview.reset()
+            self.set_status(message)
+            self.update_send()
 
     def create_asset(self):
-        path, image = self.attachment
-        settings = self.settings.copy()
+        path = self.attachment
         self.attachment = None
         self.attachment_preview.clear()
         self.attachment_preview.setToolTip("")
@@ -410,48 +570,54 @@ class RelixWindow(QMainWindow):
         self.frames.clear()
         self.history.hide()
         self.export.hide()
-        self.glb = None
+        self.clear_export()
         self.set_status("Preparing image…")
+        self.start({"kind": "create", "source": str(path), "settings": self.settings.copy()},
+                   self.show_glb, 300_000)
 
-        def create(phase):
-            phase("Input", image_payload("Input", image), None)
-            from pipeline import DepthToMeshPipeline
-            if self.pipeline is None:
-                self.pipeline = DepthToMeshPipeline()
-
-            def progress(title, encoded):
-                png = base64.b64decode(encoded)
-                with Image.open(BytesIO(png)) as stage:
-                    phase(title, image_payload(title, stage), png)
-
-            # Feed the pipeline the same orientation shown in the reference preview.
-            with TemporaryDirectory(prefix="relix-input-") as folder:
-                normalized = Path(folder) / "input.png"
-                image.save(normalized)
-                output = self.pipeline.compile_mesh(str(normalized), progress=progress, **settings)
-            binary = output["mesh"].export(file_type="glb")
-            cutout = base64.b64decode(output["stage1_cutout_b64"])
-            with Image.open(BytesIO(cutout)) as isolation:
-                scene = glb_scene(binary, path.stem, backing_mask=isolation.getchannel("A"))
-            return binary, scene, path.stem
-
-        self.start(create, self.show_glb)
-
-    def show_phase(self, name, scene, png):
-        self.preview.send(scene)
+    def show_phase(self, task, event):
+        if task is not self.task:
+            return
+        name = event["phase"]
+        scene = (task.folder / event["scene"]).read_text(encoding="utf-8")
+        self.preview.send_json(scene)
         self.set_status({"Input": "Preparing isolation…", "Isolation": "Estimating depth…",
-                             "Depth": "Building the mesh…"}.get(name, name))
-        if png is not None:
-            self.frames[name] = png
+                         "Depth": "Building the mesh…"}.get(name, name))
+        if event["image"]:
+            self.frames[name] = (task.folder / event["image"]).read_bytes()
         elif name == "Input":
-            self.frames[name] = base64.b64decode(scene["texture"].split(",", 1)[1])
+            self.frames[name] = base64.b64decode(json.loads(scene)["texture"].split(",", 1)[1])
 
-    def show_glb(self, result):
-        self.glb, scene, self.asset_name = result
-        self.preview.send(scene)
-        self.export.show()
-        self.history.setVisible(bool(self.frames))
-        self.set_status("Ready to orbit · GLB available to download")
+    def clear_export(self):
+        self.glb = None
+        if self.export_folder is not None:
+            self.export_folder.cleanup()
+            self.export_folder = None
+
+    def show_glb(self, folder, result):
+        self.export_folder = TemporaryDirectory(prefix="relix-export-")
+        self.glb = (folder / result["glb"]).replace(Path(self.export_folder.name) / "asset.glb")
+        self.asset_name = result["title"]
+        self.finish_render(folder, result, "Ready to orbit · GLB available to download", True)
+
+    def finish_render(self, folder, result, status, downloadable=False):
+        token = self.preview.send_json((folder / result["scene"]).read_text(encoding="utf-8"))
+        self.rendering = (token, status, downloadable)
+        self.set_status("Opening preview…")
+        self.deadline.start(20_000)
+        self.preview.watch(token)
+
+    def render_finished(self, token):
+        if self.rendering is None or token != self.rendering[0]:
+            return
+        _, status, downloadable = self.rendering
+        self.rendering = None
+        self.deadline.stop()
+        if downloadable:
+            self.export.show()
+            self.history.setVisible(bool(self.frames))
+        self.set_status(status)
+        self.update_send()
 
     def download(self):
         if not self.glb:
@@ -463,9 +629,9 @@ class RelixWindow(QMainWindow):
             if destination.suffix.lower() != ".glb":
                 destination = destination.with_name(destination.name + ".glb")
             try:
-                destination.write_bytes(self.glb)
+                copyfile(self.glb, destination)
             except OSError as error:
-                self.report_error(str(error))
+                self.set_status(str(error))
 
     def show_stages(self):
         dialog = QDialog(self)
@@ -490,17 +656,11 @@ class RelixWindow(QMainWindow):
         dialog.exec()
 
     def search_relics(self):
-        query = self.input.text().strip()
         self.set_status("Searching the Relix library…")
+        self.start({"kind": "search", "query": self.input.text().strip()}, self.show_results, 20_000)
 
-        def search(_phase):
-            if self.catalog is None:
-                self.catalog = Catalog(self.cache.name)
-            return self.catalog.search(query)
-
-        self.start(search, self.show_results)
-
-    def show_results(self, rows):
+    def show_results(self, folder, result):
+        rows = json.loads((folder / result["rows"]).read_text(encoding="utf-8"))
         self.results.clear()
         for row in rows:
             self.results.addItem(row["name"])
@@ -509,42 +669,24 @@ class RelixWindow(QMainWindow):
         self.set_status(f"{len(rows)} matching Relics" if rows else "No matching Relics.")
 
     def select_relic(self, row):
-        if self.task:
+        if self.busy():
             return
         product = row.data(Qt.UserRole)
-        product_id = product["id"]
-        has_mesh = any(Path(name).name.startswith(f"{product_id}_") and name.endswith(SEED_SUFFIXES)
-                       for name in self.catalog.entries)
-        image_url = product.get("image") or ""
-        image_path = PRODUCT_IMAGES / (sha256(image_url.encode()).hexdigest() + ".png")
-        if not has_mesh and not image_path.is_file():
+        if not product["has_mesh"] and not product["has_image"]:
             self.set_status("This Relic has no local preview in the bundled catalog.")
             return
         self.set_status(f"Loading {row.text()}…")
-        self.loading_relic = True
         with gzip.open(LOADING_MESH, "rt") as source:
             self.preview.send({**json.load(source), "loadingSpin": True})
+        self.start({"kind": "relic", "product": product}, self.show_relic, 30_000)
 
-        def find(_phase):
-            if not has_mesh:
-                return image_payload(row_title, open_image(image_path))
-            _asset, payload, _details = self.catalog.asset(product_id)
-            return payload
-
-        row_title = row.text()
-        self.start(find, self.show_relic)
-
-    def show_relic(self, payload):
-        self.loading_relic = False
-        self.preview.send(payload)
-        self.set_status(payload["title"])
+    def show_relic(self, folder, result):
+        self.finish_render(folder, result, result["title"])
 
     def closeEvent(self, event):
-        if self.task is not None:
-            self.set_status("Relix will be ready to close when the current task finishes.")
-            event.ignore()
-            return
-        self.cache.cleanup()
+        if self.busy():
+            self.abort_task("", closing=True)
+        self.clear_export()
         super().closeEvent(event)
 
 

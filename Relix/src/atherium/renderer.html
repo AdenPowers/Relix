@@ -80,10 +80,19 @@ try{
 const prog=program(vertex,fragment);
 const locations={};for(const n of ['time','wave','blob','thinking','matrix','rotation','skin','hasSkin','tint','tile','cutoff','side','resolution','geometryScale','meshOpacity','meshOffset','directTexture','liquidTexture'])locations[n]=gl.getUniformLocation(prog,n);
 function typed(s,type){if(Uint8Array.fromBase64){const b=Uint8Array.fromBase64(s);return new type(b.buffer,b.byteOffset,b.byteLength/type.BYTES_PER_ELEMENT);}const b=atob(s),bytes=new Uint8Array(b.length);for(let i=0;i<b.length;i++)bytes[i]=b.charCodeAt(i);return new type(bytes.buffer);}
+function bounds(positions){
+ let radius=0,height=0;
+ for(let i=0;i<positions.length;i+=3){
+  radius=Math.max(radius,positions[i]**2+positions[i+2]**2);
+  height=Math.max(height,Math.abs(positions[i+1]));
+ }
+ return [Math.sqrt(radius),height];
+}
 function mesh(data){
  const vao=gl.createVertexArray();gl.bindVertexArray(vao);const buffers=[];
+ const positions=typed(data.positions,Float32Array);
  for(const [name,key,size]of[['position','positions',3],['normal','normals',3],['texcoord','uv',2]]){
-  const buffer=gl.createBuffer();buffers.push(buffer);gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.bufferData(gl.ARRAY_BUFFER,typed(data[key],Float32Array),gl.STATIC_DRAW);const loc=gl.getAttribLocation(prog,name);gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,size,gl.FLOAT,false,0,0);
+  const buffer=gl.createBuffer();buffers.push(buffer);gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.bufferData(gl.ARRAY_BUFFER,key==='positions'?positions:typed(data[key],Float32Array),gl.STATIC_DRAW);const loc=gl.getAttribLocation(prog,name);gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,size,gl.FLOAT,false,0,0);
  }
  const colorAttribute=gl.getAttribLocation(prog,'vertexColor');
  if(data.colors){
@@ -98,7 +107,7 @@ function mesh(data){
   gl.enableVertexAttribArray(flowAttribute);gl.vertexAttribPointer(flowAttribute,1,gl.FLOAT,false,0,0);
  }else{gl.disableVertexAttribArray(flowAttribute);gl.vertexAttrib1f(flowAttribute,0);}
  const buffer=gl.createBuffer();buffers.push(buffer);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,buffer);const indices=typed(data.indices,Uint32Array);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,indices,gl.STATIC_DRAW);gl.bindVertexArray(null);return {vao,buffers,count:indices.length,blob:data.blob,title:data.title,
-  loadingSpin:data.loadingSpin===true,created:performance.now(),texture:data.textureHandle,
+  bounds:bounds(positions),loadingSpin:data.loadingSpin===true,created:performance.now(),texture:data.textureHandle,
   liquid:!!data.flow,planar:data.planar,tint:data.tint,scale:data.scale,offset:data.offset};
 }
 function dispose(m){
@@ -111,7 +120,8 @@ function dispose(m){
 function scene(data){
  if(!data.parts)return mesh(data);
  const parts=data.parts.map(mesh);
- return {title:data.title,parts,count:parts.reduce((total,part)=>total+part.count,0)};
+ return {title:data.title,parts,count:parts.reduce((total,part)=>total+part.count,0),
+  bounds:[Math.max(...parts.map(part=>part.bounds[0])),Math.max(...parts.map(part=>part.bounds[1]))]};
 }
 function textureFor(source){
  return new Promise((resolve,reject)=>{
@@ -133,7 +143,19 @@ function textureFor(source){
 let current=null,next=null,transition=0,active=true,thinking=false,skinVersion=0,rx=0,ry=0,zoom=1.25,tint=[1,1,1],hasSkin=false,tile=[.72,.72],skinTexture=gl.createTexture();
 gl.bindTexture(gl.TEXTURE_2D,skinTexture);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array([255,255,255,255]));
 gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
-window.meshTransitioning=false;window.setMesh=data=>{const m=scene(data);if(!current){current=m;window.meshTransitioning=false;}else{dispose(next);next=m;transition=performance.now();window.meshTransitioning=true;}};
+window.meshTransitioning=false;
+window.setMesh=data=>{
+ const m=scene(data);
+ if(!current){current=m;window.meshTransitioning=false;return;}
+ if(m.loadingSpin){
+  const [radius,height]=current.bounds;
+  const [spinnerRadius,spinnerHeight]=m.bounds;
+  const horizontal=1.18*Math.max(radius,.2)/Math.max(spinnerRadius,.01);
+  const vertical=1.18*Math.max(height,.2)/Math.max(spinnerHeight,.01);
+  m.loadingScale=[horizontal,vertical,horizontal];
+ }
+ dispose(next);next=m;transition=performance.now();window.meshTransitioning=true;
+};
 // Keep every pipeline phase visible even if inference completes faster than the sweep.
 let presentation=Promise.resolve(), presented=0;
 window.presentScene=data=>{
@@ -155,6 +177,7 @@ window.setThinking=value=>{thinking=!!value;};
 window.setActive=value=>{active=value;};
 const loadingTurnMs = 350;
 const entranceSeconds = .95;
+const implosionSeconds = .55;
 const neutralScale = [1, 1, 1];
 const white = [1, 1, 1];
 const ease = t => t * t * (3 - 2 * t);
@@ -163,7 +186,7 @@ window.renderState=()=>{
  const now=performance.now();
  return {active,thinking,loadingYaw:loadingAngle(next?.loadingSpin?next:current,now),title:current?.title,
   blob:current?.blob,count:current?.count,transitioning:window.meshTransitioning,
-  presented,renderError:window.rendererError,transitionKind:next?(next.loadingSpin?"implode":"sweep"):null,
+  presented,renderError:window.rendererError,transitionKind:next?(next.loadingSpin?(now-transition<entranceSeconds*1000?"grow":"implode"):"sweep"):null,
   width:canvas.width,height:canvas.height,error:gl.getError()};
 };
 window.setColor=hex=>{tint=[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)/255);};
@@ -180,7 +203,8 @@ function draw(m,time,side,cutoff,wave=-10,scale=neutralScale,opacity=1){
  gl.uniformMatrix3fv(locations.rotation,false,new Float32Array([cy,sx*sy,-cx*sy,0,cx,sx,sy,-sx*cy,cx*cy]));
  const aspect=canvas.width/canvas.height,f=1/Math.tan(34*Math.PI/360),near=.1,far=100,z=6.4/zoom;
  gl.uniformMatrix4fv(locations.matrix,false,new Float32Array([f/aspect,0,0,0,0,f,0,0,0,0,-(far+near)/(far-near),-1,0,0,z*(far+near)/(far-near)-2*far*near/(far-near),z]));
- gl.uniform3fv(locations.geometryScale,m.scale?scale.map((n,i)=>n*m.scale[i]):scale);
+ const geometryScale=m.loadingScale??m.scale;
+ gl.uniform3fv(locations.geometryScale,geometryScale?scale.map((n,i)=>n*geometryScale[i]):scale);
  gl.uniform3fv(locations.meshOffset,m.offset??[0,0,0]);gl.uniform1f(locations.meshOpacity,opacity);
  gl.uniform3fv(locations.tint,m.loadingSpin?white:(m.tint??tint));gl.uniform2fv(locations.tile,m.blob?tile:[.55,tile[1]*.55/.72]);gl.uniform1i(locations.hasSkin,hasSkin&&!m.loadingSpin?1:0);gl.uniform1i(locations.skin,0);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,m.texture??skinTexture);gl.uniform1i(locations.directTexture,!!m.texture);gl.uniform1i(locations.liquidTexture,m.liquid);gl.uniform1f(locations.cutoff,cutoff);gl.uniform1i(locations.side,side);gl.uniform2f(locations.resolution,canvas.width,canvas.height);
  gl.drawElements(gl.TRIANGLES,m.count,gl.UNSIGNED_INT,0);
@@ -192,22 +216,26 @@ function frame(now){
  const time=(now-start)/1000;let line=-1;
  if(next){
   const elapsed=(now-transition)/1000;
-  if(next.loadingSpin && elapsed<entranceSeconds){
-   const growth=ease(Math.max(0,elapsed)/entranceSeconds);
-   const remaining=1-growth;
-   const radius=1.07*growth;
+  if(next.loadingSpin && elapsed<entranceSeconds+implosionSeconds){
+   const frozen=(transition-start)/1000;
    gl.enable(gl.BLEND);
    gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
-   draw(current,time,0,1,-10,[1-.28*growth,remaining,1-.28*growth],1-ease(Math.max(0,(growth-.9)/.1)));
-   gl.clear(gl.DEPTH_BUFFER_BIT);
-   if(growth>.50){
-    draw(next,time,0,1,-10,[radius,radius,radius],ease((growth-.50)/.25 > 1 ? 1 : (growth-.50)/.25));
+   if(elapsed<entranceSeconds){
+    const growth=ease(Math.max(0,elapsed)/entranceSeconds);
+    draw(current,frozen,0,1);
+    // The stationary asset occludes the spinner as it approaches the silhouette.
+    if(growth>.70){
+     const visibility=ease(Math.min(1,(growth-.70)/.20));
+     draw(next,time,0,1,-10,[growth,growth,growth],visibility);
+    }
+   }else{
+    draw(next,time,0,1);
+    const implode=ease((elapsed-entranceSeconds)/implosionSeconds);
+    const height=1-implode;
+    draw(current,frozen,0,1,-10,[1-.6*implode,height,1-.6*implode],
+         ease(Math.min(1,height/.13)));
    }
    gl.disable(gl.BLEND);
-  }
-  else if(next.loadingSpin && elapsed<entranceSeconds+.18){
-   const radius=1+.07*(1-ease((elapsed-entranceSeconds)/.18));
-   draw(next,time,0,1,-10,[radius,radius,radius]);
   }
   else if(next.loadingSpin){dispose(current);current=next;next=null;window.meshTransitioning=false;draw(current,time,0,1);}
   else if(elapsed<.7){line=1.35-(elapsed/.7)*2.7;draw(current,time,0,1,line);}

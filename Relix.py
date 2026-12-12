@@ -4,6 +4,7 @@ import gzip
 from hashlib import sha256
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -38,7 +39,11 @@ QLabel#workspaceTitle { font-size: 14px; }
 QFrame#composerShell {
     background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #2c2e30,stop:.50 #292b2d,stop:1 #202021);
 }
-QLineEdit#composerInput { border: 0; padding: 0; background: transparent; font-size: 15px; }
+QLineEdit#composerInput {
+    border: 0; padding: 0; background: transparent; font-size: 15px;
+    selection-background-color: #656569; selection-color: #fff;
+}
+QLabel#attachmentPreview { background: #141415; border: 1px solid #4b4b4d; border-radius: 4px; }
 QPushButton, QComboBox { border: 0; border-radius: 4px; padding: 6px 9px; background: #242426; }
 QPushButton:hover { background: #343436; }
 QPushButton#panelIcon { padding: 0; background: transparent; }
@@ -50,6 +55,7 @@ QMenu::item { padding: 7px 22px; }
 QMenu::item:selected { background: #343436; }
 QListWidget { border: 1px solid #292929; }
 QListWidget::item { padding: 6px; }
+QListWidget::item:selected { background: #545457; color: #fff; }
 QSlider::groove:horizontal { height: 3px; background: #424244; border-radius: 1px; }
 QSlider::sub-page:horizontal { background: #9b9b9c; border-radius: 1px; }
 QSlider::handle:horizontal { width: 13px; background: #f3f3f3; margin: -5px 0; border-radius: 6px; }
@@ -158,7 +164,7 @@ class RelixWindow(QMainWindow):
         self.resize(560, 790)
         self.setMinimumSize(380, 530)
         self.mode = "Search"
-        self.image_path = None
+        self.attachment = None
         self.glb = None
         self.frames = {}
         self.loading_relic = False
@@ -226,12 +232,13 @@ class RelixWindow(QMainWindow):
         self.search_icon.setAlignment(Qt.AlignCenter)
         self.search_icon.setPixmap(panel_icon("search").pixmap(QSize(20, 20)))
         composer.addWidget(self.search_icon)
-        self.add = self.icon_button("add", "Add image or import a GLB")
-        attachments = QMenu(self.add)
-        attachments.addAction("Add image…", self.add_image)
-        attachments.addAction("Import GLB…", self.import_glb)
-        self.add.setMenu(attachments)
+        self.add = self.icon_button("add", "Add image", self.add_image)
         composer.addWidget(self.add)
+        self.attachment_preview = QLabel(objectName="attachmentPreview")
+        self.attachment_preview.setAlignment(Qt.AlignCenter)
+        self.attachment_preview.setFixedSize(48, 48)
+        self.attachment_preview.hide()
+        composer.addWidget(self.attachment_preview)
         self.input = QLineEdit(objectName="composerInput")
         palette = self.input.palette()
         palette.setColor(QPalette.PlaceholderText, QColor("#9c9c9e"))
@@ -278,12 +285,13 @@ class RelixWindow(QMainWindow):
             "Describe your 3D asset and attach a reference image" if creating else "Search products — try T-shirt")
         self.search_icon.setVisible(not creating)
         self.add.setVisible(creating)
+        self.attachment_preview.setVisible(creating and self.attachment is not None)
         self.send.setAccessibleName("Create 3D asset" if creating else "Search Relics")
         self.results.setVisible(not creating and self.results.count() > 0)
         self.update_send()
 
     def update_send(self):
-        self.send.setEnabled(self.task is None and (self.mode == "Search" or self.image_path is not None))
+        self.send.setEnabled(self.task is None and (self.mode == "Search" or self.attachment is not None))
 
     def show_info(self):
         QMessageBox.information(self, "Relix", "Drag to orbit. Control-scroll to zoom. "
@@ -293,9 +301,28 @@ class RelixWindow(QMainWindow):
         name, _ = QFileDialog.getOpenFileName(
             self, "Add reference image", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)")
         if name:
-            self.image_path = Path(name)
-            self.set_status(f"Ready to create from {self.image_path.name}")
-            self.update_send()
+            self.attach_image(Path(name))
+
+    def attach_image(self, path):
+        try:
+            image = open_image(path)
+        except (OSError, ValueError, Image.DecompressionBombError) as error:
+            self.set_status(f"Could not open {path.name}: {error}")
+            return
+        thumbnail = image.copy()
+        thumbnail.thumbnail((88, 88), Image.Resampling.LANCZOS)
+        with BytesIO() as buffer:
+            thumbnail.save(buffer, format="PNG")
+            pixmap = QPixmap()
+            pixmap.loadFromData(buffer.getvalue(), "PNG")
+        pixmap.setDevicePixelRatio(2)
+        self.attachment = (path, image)
+        self.attachment_preview.setPixmap(pixmap)
+        self.attachment_preview.setToolTip(path.name)
+        self.attachment_preview.setAccessibleName(f"Attached image {path.name}")
+        self.attachment_preview.setVisible(self.mode == "Create")
+        self.set_status("")
+        self.update_send()
 
     def show_settings(self):
         dialog = QDialog(self)
@@ -346,7 +373,7 @@ class RelixWindow(QMainWindow):
             return
         if self.mode == "Search":
             self.search_relics()
-        elif self.image_path is not None:
+        elif self.attachment is not None:
             self.create_asset()
 
     def start(self, function, finished):
@@ -372,7 +399,13 @@ class RelixWindow(QMainWindow):
         self.set_status(error)
 
     def create_asset(self):
-        path, settings = self.image_path, self.settings.copy()
+        path, image = self.attachment
+        settings = self.settings.copy()
+        self.attachment = None
+        self.attachment_preview.clear()
+        self.attachment_preview.setToolTip("")
+        self.attachment_preview.setAccessibleName("")
+        self.attachment_preview.hide()
         self.frames.clear()
         self.history.hide()
         self.export.hide()
@@ -380,7 +413,6 @@ class RelixWindow(QMainWindow):
         self.set_status("Preparing image…")
 
         def create(phase):
-            image = open_image(path)
             phase("Input", image_payload("Input", image), None)
             from pipeline import DepthToMeshPipeline
             if self.pipeline is None:
@@ -419,25 +451,6 @@ class RelixWindow(QMainWindow):
         self.export.show()
         self.history.setVisible(bool(self.frames))
         self.set_status("Ready to orbit · GLB available to download")
-
-    def import_glb(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Import GLB", "", "GLB files (*.glb)")
-        if not path or self.task:
-            return
-        source = Path(path)
-        self.frames.clear()
-        self.history.hide()
-        self.export.hide()
-        self.glb = None
-        self.set_status("Opening GLB…")
-
-        def read(_phase):
-            if source.stat().st_size > 64 * 1024 * 1024:
-                raise ValueError("Choose a GLB smaller than 64 MB.")
-            binary = source.read_bytes()
-            return binary, glb_scene(binary, source.stem), source.stem
-
-        self.start(read, self.show_glb)
 
     def download(self):
         if not self.glb:
@@ -537,9 +550,18 @@ class RelixWindow(QMainWindow):
 def main():
     app = QApplication([])
     app.setApplicationName("Relix")
+    app.setStyle("Fusion")
+    palette = app.palette()
+    palette.setColor(QPalette.Highlight, QColor("#57575b"))
+    palette.setColor(QPalette.HighlightedText, QColor("#ffffff"))
+    palette.setColor(QPalette.Accent, QColor("#d0d0d2"))
+    app.setPalette(palette)
     app.setStyleSheet(STYLES)
     window = RelixWindow()
-    window.show()
+    if os.environ.get("RELIX_REMOTE_WINDOW"):
+        window.showFullScreen()
+    else:
+        window.show()
     return app.exec()
 
 

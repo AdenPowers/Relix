@@ -1,27 +1,9 @@
 {
-  "name": "Relix desktop",
-  "build": {
-    "dockerfile": "Dockerfile"
-  },
-  "features": {
-    "ghcr.io/devcontainers/features/desktop-lite:1": {}
-  },
-  "remoteUser": "vscode",
-  "postCreateCommand": "python3 -c 'from relix_runtime import prepare_environment; prepare_environment()'",
-  "remoteEnv": {
-    "QTWEBENGINE_CHROMIUM_FLAGS": "--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader",
-    "RELIX_CODESPACE_DESKTOP": "1"
-  },
-  "forwardPorts": [
-    6080
-  ],
+  "name": "Relix",
   "portsAttributes": {
     "6080": {
       "label": "Relix desktop",
       "onAutoForward": "openBrowser"
-    },
-    "5901": {
-      "onAutoForward": "ignore"
     }
   }
 }

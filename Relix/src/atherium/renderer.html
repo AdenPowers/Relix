@@ -8,31 +8,40 @@ if(!gl){document.getElementById('error').textContent='Atherium requires GPU rend
 const vertex=`#version 300 es
 precision highp float;
 in vec3 position;in vec3 normal;in vec2 texcoord;in vec3 vertexColor;in float liquidFlow;
-uniform float time;uniform float wave;uniform bool blob;uniform bool thinking;uniform mat4 matrix;uniform mat3 rotation;uniform vec3 geometryScale;uniform vec3 meshOffset;
+uniform float time;uniform float wave;uniform bool blob;uniform bool thinking;uniform mat4 matrix;uniform mat3 rotation;uniform vec3 geometryScale;uniform vec3 meshOffset;uniform float roundness;uniform vec3 roundSize;uniform float shapeTime;
 out vec3 N;out vec3 P;out vec2 UV;out vec3 surfaceColor;out float flow;
+vec3 liquidShape(vec3 p){
+ float theta=acos(clamp(p.y,-1.,1.));float phi=atan(p.z,p.x);
+ float phase=mod(shapeTime*(thinking?1.7:1.),3.)/3.*6.2831853;
+ float lx=cos(phase),ly=sin(phase),e=sin(theta);
+ float radius=1.+sin(phi*2.+lx*.75+ly*.35)*.068*e+cos(theta*3.+lx*.55-ly*.42)*.048+sin((phi+theta)*3.+lx*.38+ly*.52)*.026*e+cos(phi*9.-theta*6.+lx*.9+ly*.7)*.009*e;
+ return p*radius*vec3(1.03,1.,.97);
+}
 void main(){
  vec3 p=position;vec3 n=normal;
- if(blob){
-  float theta=acos(clamp(position.y,-1.,1.));float phi=texcoord.x*6.2831853;
-  float phase=mod(time*(thinking?1.7:1.),3.)/3.*6.2831853;float lx=cos(phase),ly=sin(phase),e=sin(theta);
-  float radius=1.+sin(phi*2.+lx*.75+ly*.35)*.068*e+cos(theta*3.+lx*.55-ly*.42)*.048+sin((phi+theta)*3.+lx*.38+ly*.52)*.026*e+cos(phi*9.-theta*6.+lx*.9+ly*.7)*.009*e;
-  p*=radius*vec3(1.03,1.,.97);
- }
+ if(blob)p=liquidShape(p);
  // Keep the first ring attached to the relief as the rear surface moves.
  float motion=liquidFlow*liquidFlow;
  float wavePhase=time*2.1+position.y*10.+position.x*5.;
  p.x+=motion*.036*sin(wavePhase);
  p.y+=motion*.018*sin(wavePhase*.7+position.z*8.);
  p.z+=motion*.054*sin(wavePhase+position.z*21.);
- vec3 rotated=rotation*(p*geometryScale+meshOffset);
+ p=p*geometryScale+meshOffset;
+ n/=max(geometryScale,vec3(.001));
+ if(roundness>0.){
+  vec3 direction=length(p)>.0001?normalize(p):vec3(0.,1.,0.);
+  p=mix(p,liquidShape(direction)*roundSize,roundness);
+  n=mix(n,direction/max(roundSize,vec3(.001)),roundness);
+ }
+ vec3 rotated=rotation*p;
  float band=exp(-pow((rotated.y-wave)/.095,2.));
  rotated+=normalize(rotation*n)*band*.045;
- P=rotated;N=rotation*(n/max(geometryScale,vec3(.001)));UV=texcoord;surfaceColor=vertexColor;flow=liquidFlow;gl_Position=matrix*vec4(P,1.);
+ P=rotated;N=rotation*n;UV=texcoord;surfaceColor=vertexColor;flow=liquidFlow;gl_Position=matrix*vec4(P,1.);
 }`;
 const fragment=`#version 300 es
 precision highp float;
 in vec3 N;in vec3 P;in vec2 UV;in vec3 surfaceColor;in float flow;out vec4 color;
-uniform float time;uniform sampler2D skin;uniform bool hasSkin;uniform bool directTexture;uniform bool liquidTexture;uniform vec3 tint;uniform vec2 tile;
+uniform float time;uniform sampler2D skin;uniform bool hasSkin;uniform bool directTexture;uniform bool liquidTexture;uniform bool spinning;uniform float roundness;uniform vec3 tint;uniform vec2 tile;
 uniform float cutoff;uniform float wave;uniform int side;uniform vec2 resolution;uniform float meshOpacity;
 void main(){
  float y=P.y;
@@ -57,18 +66,21 @@ void main(){
     pixel.rgb*=mix(1.,ripple+glint*.24,amount);
    }
   }else if(pixel.a<.05)discard;
-  color=vec4(pixel.rgb,pixel.a*meshOpacity);
+  float light=.56+.37*abs(normalize(N).z);
+  color=vec4(mix(pixel.rgb,vec3(light),roundness),mix(pixel.a,1.,roundness)*meshOpacity);
   return;
  }
  float motion=time*2.;vec2 uv=UV+vec2(sin(UV.y*18.+motion*2.4)*.0014+sin((UV.x+UV.y)*31.-motion*1.8)*.0007,-motion*.006+sin(UV.x*14.+motion*1.6)*.001);
- if(hasSkin){color=vec4(texture(skin,uv/tile).rgb*tint,meshOpacity);return;}
+ if(hasSkin&&roundness==0.){color=vec4(texture(skin,uv/tile).rgb*tint,meshOpacity);return;}
  float a=sin(UV.y*28.+time*3.2),b=sin(UV.x*24.-time*2.8),c=sin((UV.x+UV.y)*19.+time*2.1);
  vec3 n=normalize(N+vec3(a*.003+c*.001,b*.003-c*.001,c*.001));
- if(!gl_FrontFacing)n=-n;
+ if(spinning){
+  if(dot(n,P)<0.)n=-n;
+ }else if(!gl_FrontFacing)n=-n;
  vec3 l=normalize(vec3(-.35,.55,1.)),view=normalize(vec3(0.,0.,6.4)-P);
  float diffuse=max(dot(n,l),0.);float spec=pow(max(dot(n,normalize(l+view)),0.),46.);
  float fill=max(dot(n,normalize(vec3(1.8,-.6,2.8))),0.);
- vec3 base=tint*surfaceColor*(.48+.38*diffuse+.08*fill)+vec3(spec*.10);
+ vec3 base=mix(tint*surfaceColor,vec3(1.),roundness)*(.48+.38*diffuse+.08*fill)+vec3(spec*.10);
  float band=exp(-pow((P.y-wave)/.09,2.));
  color=vec4(base+vec3(band*.035),meshOpacity);
 }`;
@@ -78,7 +90,7 @@ function program(v,f){
 }
 try{
 const prog=program(vertex,fragment);
-const locations={};for(const n of ['time','wave','blob','thinking','matrix','rotation','skin','hasSkin','tint','tile','cutoff','side','resolution','geometryScale','meshOpacity','meshOffset','directTexture','liquidTexture'])locations[n]=gl.getUniformLocation(prog,n);
+const locations={};for(const n of ['time','wave','blob','thinking','matrix','rotation','skin','hasSkin','tint','tile','cutoff','side','resolution','geometryScale','meshOpacity','meshOffset','directTexture','liquidTexture','spinning','roundness','roundSize','shapeTime'])locations[n]=gl.getUniformLocation(prog,n);
 function typed(s,type){if(Uint8Array.fromBase64){const b=Uint8Array.fromBase64(s);return new type(b.buffer,b.byteOffset,b.byteLength/type.BYTES_PER_ELEMENT);}const b=atob(s),bytes=new Uint8Array(b.length);for(let i=0;i<b.length;i++)bytes[i]=b.charCodeAt(i);return new type(bytes.buffer);}
 function bounds(positions){
  let radius=0,height=0;
@@ -150,9 +162,12 @@ window.setMesh=data=>{
  if(m.loadingSpin){
   const [radius,height]=current.bounds;
   const [spinnerRadius,spinnerHeight]=m.bounds;
-  const horizontal=1.18*Math.max(radius,.2)/Math.max(spinnerRadius,.01);
-  const vertical=1.18*Math.max(height,.2)/Math.max(spinnerHeight,.01);
-  m.loadingScale=[horizontal,vertical,horizontal];
+  const horizontal=Math.max(radius,.2);
+  const vertical=Math.max(height,.2);
+  m.roundSize=current.blob&&!current.loadingSpin?neutralScale:[horizontal,vertical,horizontal];
+  m.loadingScale=[horizontal/Math.max(spinnerRadius,.01),vertical/Math.max(spinnerHeight,.01),horizontal/Math.max(spinnerRadius,.01)];
+  m.sourceSeconds=current.blob&&!current.loadingSpin?0:.63;
+  m.morphClock=performance.now();
  }
  dispose(next);next=m;transition=performance.now();window.meshTransitioning=true;
 };
@@ -175,18 +190,29 @@ window.presentScene=data=>{
 };
 window.setThinking=value=>{thinking=!!value;};
 window.setActive=value=>{active=value;};
+const spinnerSeconds = .94;
+const handoffSeconds = .17;
 const loadingTurnMs = 350;
-const entranceSeconds = .95;
-const implosionSeconds = .55;
 const neutralScale = [1, 1, 1];
 const white = [1, 1, 1];
-const ease = t => t * t * (3 - 2 * t);
-const loadingAngle = (m, now) => m?.loadingSpin ? (now - m.created) * 2 * Math.PI / loadingTurnMs : 0;
+const clamp = t => Math.max(0,Math.min(1,t));
+const ease = t => t*t*(3-2*t);
+function loadingAngle(m,now){
+ if(!m?.loadingSpin)return 0;
+ if(!m.morphClock)return (now-m.created)*2*Math.PI/loadingTurnMs;
+ const elapsed=Math.max(0,(now-m.morphClock)/1000-m.sourceSeconds);
+ const acceleration=spinnerSeconds*.85;
+ const turnsAtFullSpeed=elapsed<acceleration
+  ?elapsed*elapsed/(2*acceleration)
+  :elapsed-acceleration/2;
+ return turnsAtFullSpeed*2000*Math.PI/loadingTurnMs;
+}
 window.renderState=()=>{
  const now=performance.now();
- return {active,thinking,loadingYaw:loadingAngle(next?.loadingSpin?next:current,now),title:current?.title,
+ const spin=next?.loadingSpin?next:current;
+ return {active,thinking,loadingYaw:loadingAngle(spin,now),title:current?.title,
   blob:current?.blob,count:current?.count,transitioning:window.meshTransitioning,
-  presented,renderError:window.rendererError,transitionKind:next?(next.loadingSpin?(now-transition<entranceSeconds*1000?"grow":"implode"):"sweep"):null,
+  presented,renderError:window.rendererError,transitionKind:next?(next.loadingSpin?"morph":"sweep"):null,
   width:canvas.width,height:canvas.height,error:gl.getError()};
 };
 window.setColor=hex=>{tint=[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)/255);};
@@ -195,18 +221,21 @@ window.setSkin=url=>{
  const image=new Image();image.onload=()=>{if(version!==skinVersion)return;gl.bindTexture(gl.TEXTURE_2D,skinTexture);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,image);gl.generateMipmap(gl.TEXTURE_2D);tile=[current?.blob ? .72 : .55,(current?.blob ? .72 : .55)*image.height/image.width];hasSkin=true;};image.src=url;
 };
 let last=0,start=performance.now();
-function draw(m,time,side,cutoff,wave=-10,scale=neutralScale,opacity=1){
- if(!m)return;if(m.parts){m.parts.forEach(part=>draw(part,time,side,cutoff,wave,scale,opacity));return;}gl.useProgram(prog);gl.bindVertexArray(m.vao);gl.uniform1f(locations.time,time);gl.uniform1f(locations.wave,wave);gl.uniform1i(locations.blob,m.blob?1:0);gl.uniform1i(locations.thinking,thinking&&!next?1:0);
+function draw(m,time,side,cutoff,wave=-10,morph=null){
+ if(!m)return;if(m.parts){m.parts.forEach(part=>draw(part,time,side,cutoff,wave,morph));return;}gl.useProgram(prog);gl.bindVertexArray(m.vao);gl.uniform1f(locations.time,time);gl.uniform1f(locations.wave,wave);gl.uniform1i(locations.blob,m.blob?1:0);gl.uniform1i(locations.thinking,thinking&&!next?1:0);
  const yaw = m.planar ? 0 : ry + loadingAngle(m, start + time * 1000);
- const pitch = m.planar ? 0 : rx + (m.loadingSpin ? -.17 : 0);
+ const pitch = m.planar ? 0 : rx + (m.loadingSpin ? -.17*(1-(morph?.roundness??0)) : 0);
  const cx=Math.cos(pitch),sx=Math.sin(pitch),cy=Math.cos(yaw),sy=Math.sin(yaw);
  gl.uniformMatrix3fv(locations.rotation,false,new Float32Array([cy,sx*sy,-cx*sy,0,cx,sx,sy,-sx*cy,cx*cy]));
  const aspect=canvas.width/canvas.height,f=1/Math.tan(34*Math.PI/360),near=.1,far=100,z=6.4/zoom;
  gl.uniformMatrix4fv(locations.matrix,false,new Float32Array([f/aspect,0,0,0,0,f,0,0,0,0,-(far+near)/(far-near),-1,0,0,z*(far+near)/(far-near)-2*far*near/(far-near),z]));
  const geometryScale=m.loadingScale??m.scale;
- gl.uniform3fv(locations.geometryScale,geometryScale?scale.map((n,i)=>n*geometryScale[i]):scale);
- gl.uniform3fv(locations.meshOffset,m.offset??[0,0,0]);gl.uniform1f(locations.meshOpacity,opacity);
- gl.uniform3fv(locations.tint,m.loadingSpin?white:(m.tint??tint));gl.uniform2fv(locations.tile,m.blob?tile:[.55,tile[1]*.55/.72]);gl.uniform1i(locations.hasSkin,hasSkin&&!m.loadingSpin?1:0);gl.uniform1i(locations.skin,0);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,m.texture??skinTexture);gl.uniform1i(locations.directTexture,!!m.texture);gl.uniform1i(locations.liquidTexture,m.liquid);gl.uniform1f(locations.cutoff,cutoff);gl.uniform1i(locations.side,side);gl.uniform2f(locations.resolution,canvas.width,canvas.height);
+ gl.uniform3fv(locations.geometryScale,geometryScale??neutralScale);
+ gl.uniform1f(locations.roundness,morph?.roundness??0);
+ gl.uniform3fv(locations.roundSize,morph?.size??neutralScale);
+ gl.uniform1f(locations.shapeTime,morph?.shapeTime??time);
+ gl.uniform3fv(locations.meshOffset,m.offset??[0,0,0]);gl.uniform1f(locations.meshOpacity,morph?.opacity??1);
+ gl.uniform3fv(locations.tint,m.loadingSpin?white:(m.tint??tint));gl.uniform2fv(locations.tile,m.blob?tile:[.55,tile[1]*.55/.72]);gl.uniform1i(locations.hasSkin,hasSkin&&!m.loadingSpin?1:0);gl.uniform1i(locations.skin,0);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,m.texture??skinTexture);gl.uniform1i(locations.directTexture,!!m.texture);gl.uniform1i(locations.liquidTexture,m.liquid);gl.uniform1i(locations.spinning,!!m.loadingSpin);gl.uniform1f(locations.cutoff,cutoff);gl.uniform1i(locations.side,side);gl.uniform2f(locations.resolution,canvas.width,canvas.height);
  gl.drawElements(gl.TRIANGLES,m.count,gl.UNSIGNED_INT,0);
 }
 function frame(now){
@@ -216,26 +245,28 @@ function frame(now){
  const time=(now-start)/1000;let line=-1;
  if(next){
   const elapsed=(now-transition)/1000;
-  if(next.loadingSpin && elapsed<entranceSeconds+implosionSeconds){
-   const frozen=(transition-start)/1000;
-   gl.enable(gl.BLEND);
-   gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
-   if(elapsed<entranceSeconds){
-    const growth=ease(Math.max(0,elapsed)/entranceSeconds);
-    draw(current,frozen,0,1);
-    // The stationary asset occludes the spinner as it approaches the silhouette.
-    if(growth>.70){
-     const visibility=ease(Math.min(1,(growth-.70)/.20));
-     draw(next,time,0,1,-10,[growth,growth,growth],visibility);
+  if(next.loadingSpin && elapsed<next.sourceSeconds+spinnerSeconds){
+   const morph={size:next.roundSize,shapeTime:time};
+   if(elapsed<next.sourceSeconds){
+    const overlapStart=next.sourceSeconds-handoffSeconds;
+    const roundness=ease(clamp(elapsed/overlapStart));
+    if(elapsed>=overlapStart){
+     // Both meshes coincide on the rounded surface during the topology change.
+     const handoff=ease(clamp((elapsed-overlapStart)/handoffSeconds));
+     gl.enable(gl.BLEND);
+     gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+     draw(next,time,0,1,-10,{...morph,roundness:1});
+     gl.disable(gl.DEPTH_TEST);
+     draw(current,time,0,1,-10,{...morph,roundness:1,opacity:1-handoff});
+     gl.enable(gl.DEPTH_TEST);gl.disable(gl.BLEND);
+    }else{
+     draw(current,time,0,1,-10,{...morph,roundness});
     }
    }else{
-    draw(next,time,0,1);
-    const implode=ease((elapsed-entranceSeconds)/implosionSeconds);
-    const height=1-implode;
-    draw(current,frozen,0,1,-10,[1-.6*implode,height,1-.6*implode],
-         ease(Math.min(1,height/.13)));
+    // The same visible surface reshapes and picks up spin continuously.
+    const progress=clamp((elapsed-next.sourceSeconds)/spinnerSeconds);
+    draw(next,time,0,1,-10,{...morph,roundness:1-ease(progress)});
    }
-   gl.disable(gl.BLEND);
   }
   else if(next.loadingSpin){dispose(current);current=next;next=null;window.meshTransitioning=false;draw(current,time,0,1);}
   else if(elapsed<.7){line=1.35-(elapsed/.7)*2.7;draw(current,time,0,1,line);}

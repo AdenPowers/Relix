@@ -47,7 +47,8 @@ QLabel#attachmentPreview { background: #141415; border: 1px solid #4b4b4d; borde
 QPushButton, QComboBox { border: 0; border-radius: 4px; padding: 6px 9px; background: #242426; }
 QPushButton:hover { background: #343436; }
 QPushButton#panelIcon { padding: 0; background: transparent; }
-QPushButton#panelIcon:hover, QPushButton#panelIcon:focus { background: #ffffff12; }
+QPushButton#panelIcon:hover, QPushButton#panelIcon:focus { background: #38383b; }
+QPushButton#panelIcon:pressed { background: #505054; }
 QPushButton#panelIcon::menu-indicator { width: 0; image: none; }
 QLabel#status, QLabel#settingValue { color: #a0a0a4; }
 QDialog, QMenu, QListWidget { background: #181819; }
@@ -70,7 +71,7 @@ ICON_PATHS = {
     "search": '<circle cx="10.5" cy="10.5" r="5.7"/><path d="m15 15 4.8 4.8"/>',
     "add": '<path d="M12 5v14M5 12h14"/>',
     "chevron": '<path d="m5 15 7-6 7 6"/>',
-    "send": '<path d="M4.5 12h14.7m-5.8-5.6 5.8 5.6-5.8 5.6"/>',
+    "send": '<path d="M12 19.4V4.6m-5.6 5.8L12 4.6l5.6 5.8"/>',
     "gear": '<path d="m10.5 3-.7 2.6-1.7.8-2.4-1.2-2 2 1.2 2.4-.8 1.7-2.6.7v2.7l2.6.7.8 1.7-1.2 2.4 2 2 2.4-1.2 1.7.8.7 2.6h2.8l.7-2.6 1.7-.8 2.4 1.2 2-2-1.2-2.4.8-1.7 2.6-.7V12l-2.6-.7-.8-1.7 1.2-2.4-2-2-2.4 1.2-1.7-.8-.7-2.6z" transform="translate(1.2 0) scale(.9)"/><circle cx="12" cy="12" r="3.1"/>',
 }
 

@@ -13,6 +13,7 @@ from relix_preview import ROOT, glb_scene, image_payload, open_image
 from atherium.catalog import Catalog, SEED_SUFFIXES
 
 PRODUCT_IMAGES = ROOT / "Relix" / "library" / "images"
+CREATE_SWEEPS = {"Input": 1, "Isolation": -1, "Depth": 1, "Mesh": -1}
 
 
 def write_json(path, value):
@@ -27,7 +28,9 @@ def create(folder, job):
     source = Path(job["source"])
     def show(title, png, preview):
         name = title.lower()
-        write_json(folder / (name + ".json"), image_payload(title, preview))
+        scene = image_payload(title, preview)
+        scene["createSweep"] = CREATE_SWEEPS[title]
+        write_json(folder / (name + ".json"), scene)
         if png is not None:
             (folder / (name + ".png")).write_bytes(png)
         tell(phase=title, scene=name + ".json", image=name + ".png" if png is not None else None)
@@ -45,7 +48,9 @@ def create(folder, job):
     binary = result["mesh"].export(file_type="glb")
     (folder / "asset.glb").write_bytes(binary)
     with Image.open(folder / "isolation.png") as cutout:
-        write_json(folder / "asset.json", glb_scene(binary, source.stem, backing_mask=cutout.getchannel("A")))
+        scene = glb_scene(binary, source.stem, backing_mask=cutout.getchannel("A"))
+    scene["createSweep"] = CREATE_SWEEPS["Mesh"]
+    write_json(folder / "asset.json", scene)
     return {"scene": "asset.json", "title": source.stem, "glb": "asset.glb"}
 
 

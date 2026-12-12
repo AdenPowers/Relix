@@ -328,13 +328,13 @@ class RelixWindow(QMainWindow):
         for mode in ("Search", "Create"):
             menu.addAction(mode, lambda _checked=False, selected=mode: self.choose_mode(selected))
         self.mode_button.setMenu(menu)
-        footer.addWidget(self.mode_button, 0, Qt.AlignRight)
 
         shell = QFrame(objectName="composerShell")
         shell.setMinimumHeight(76)
         composer = QHBoxLayout(shell)
         composer.setContentsMargins(12, 10, 12, 10)
         composer.setSpacing(7)
+        composer.addWidget(self.mode_button)
         self.search_icon = QLabel()
         self.search_icon.setFixedWidth(31)
         self.search_icon.setAlignment(Qt.AlignCenter)

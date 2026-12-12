@@ -159,8 +159,8 @@ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl
 window.meshTransitioning=false;
 window.shownScene=0;
 window.setMesh=(data,token=0)=>{
- const m=scene(data);m.token=token;
- if(!current){current=m;window.meshTransitioning=false;return;}
+ const m=scene(data);m.token=token;m.createSweep=data.createSweep??0;
+ if(!current){current=m;holdStage();window.meshTransitioning=false;return;}
  if(m.loadingSpin){
   const [radius,height]=current.bounds;
   const [spinnerRadius,spinnerHeight]=m.bounds;
@@ -177,12 +177,13 @@ window.setMesh=(data,token=0)=>{
 let presentation=Promise.resolve(), presented=0;
 window.presentScene=(data,token)=>{
  presentation=presentation.then(async()=>{
-  if(window.meshTransitioning){
-   await new Promise(resolve=>{
-    function poll(){if(window.meshTransitioning)requestAnimationFrame(poll);else resolve();}
-    poll();
-   });
-  }
+  await new Promise(resolve=>{
+   function poll(){
+    if(window.meshTransitioning||performance.now()<(current?.holdUntil??0))requestAnimationFrame(poll);
+    else resolve();
+   }
+   poll();
+  });
   for(const part of data.parts??[data]){
    if(part.texture)part.textureHandle=await textureFor(part.texture);
   }
@@ -194,6 +195,8 @@ window.setActive=value=>{active=value;};
 const spinnerSeconds = .94;
 const handoffSeconds = .20;
 const recolorSeconds = .42;
+const createSweepSeconds = .85;
+const stageHoldMs = 320;
 const loadingTurnMs = 350;
 const neutralScale = [1, 1, 1];
 const white = [1, 1, 1];
@@ -214,7 +217,8 @@ window.renderState=()=>{
  const spin=next?.loadingSpin?next:current;
  return {active,thinking,loadingYaw:loadingAngle(spin,now),title:current?.title,
   blob:current?.blob,count:current?.count,transitioning:window.meshTransitioning,
-  presented,renderError:window.rendererError,transitionKind:next?(next.loadingSpin||current?.loadingSpin?"morph":"blend"):null,
+  presented,renderError:window.rendererError,transitionKind:next?(next.createSweep?"create-sweep":next.loadingSpin||current?.loadingSpin?"morph":"blend"):null,
+  sweepDirection:next?.createSweep??0,
   width:canvas.width,height:canvas.height,error:gl.getError()};
 };
 window.setColor=hex=>{tint=[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)/255);};
@@ -224,7 +228,7 @@ window.setSkin=url=>{
 };
 let last=0,start=performance.now();
 function draw(m,time,wave=-10,morph=null){
- if(!m)return;if(m.parts){m.parts.forEach(part=>draw(part,time,wave,morph));return;}gl.useProgram(prog);gl.bindVertexArray(m.vao);gl.uniform1f(locations.time,time);gl.uniform1f(locations.wave,wave);gl.uniform1i(locations.blob,m.blob?1:0);gl.uniform1i(locations.thinking,thinking&&!next?1:0);
+ if(!m)return;if(m.parts){m.parts.forEach(part=>draw(part,time,wave,morph));return;}gl.useProgram(prog);gl.bindVertexArray(m.vao);gl.uniform1f(locations.time,m.planar?0:time);gl.uniform1f(locations.wave,m.planar?-10:wave);gl.uniform1i(locations.blob,m.blob?1:0);gl.uniform1i(locations.thinking,thinking&&!next?1:0);
  const yaw = m.planar ? 0 : ry + loadingAngle(m, start + time * 1000);
  const pitch = m.planar ? 0 : rx + (m.loadingSpin ? -.17*(1-(morph?.roundness??0)) : 0);
  const cx=Math.cos(pitch),sx=Math.sin(pitch),cy=Math.cos(yaw),sy=Math.sin(yaw);
@@ -235,7 +239,7 @@ function draw(m,time,wave=-10,morph=null){
  gl.uniform3fv(locations.geometryScale,geometryScale??neutralScale);
  gl.uniform1f(locations.roundness,morph?.roundness??0);
  gl.uniform3fv(locations.roundSize,morph?.size??neutralScale);
- gl.uniform1f(locations.shapeTime,morph?.shapeTime??time);
+ gl.uniform1f(locations.shapeTime,m.planar?0:(morph?.shapeTime??time));
  gl.uniform3fv(locations.meshOffset,m.offset??[0,0,0]);
  gl.uniform3fv(locations.tint,m.loadingSpin?white:(m.tint??tint));gl.uniform2fv(locations.tile,m.blob?tile:[.55,tile[1]*.55/.72]);gl.uniform1i(locations.hasSkin,hasSkin&&!m.loadingSpin?1:0);gl.uniform1i(locations.skin,0);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,m.texture??skinTexture);gl.uniform1i(locations.directTexture,!!m.texture);gl.uniform1i(locations.liquidTexture,m.liquid);gl.uniform1i(locations.spinning,!!m.loadingSpin);
  gl.drawElements(gl.TRIANGLES,m.count,gl.UNSIGNED_INT,0);
@@ -250,14 +254,26 @@ void main(){
 }`,`#version 300 es
 precision highp float;
 in vec2 uv;out vec4 color;
-uniform sampler2D first;uniform sampler2D second;uniform float amount;
+uniform sampler2D first;uniform sampler2D second;uniform float amount;uniform int direction;
 void main(){
  vec4 a=texture(first,uv),b=texture(second,uv);
- color=mix(vec4(a.rgb*a.a,a.a),vec4(b.rgb*b.a,b.a),amount);
+ float weight=amount;
+ float glint=0.;
+ if(direction!=0){
+  float axis=direction>0?uv.y:1.-uv.y;
+  float feather=.055;
+  float edge=mix(-feather,1.+feather,amount);
+  weight=1.-smoothstep(edge-feather,edge+feather,axis);
+  float distance=(axis-edge)/.025;
+  glint=.095*exp(-distance*distance)*sin(3.14159265*amount);
+ }
+ color=mix(vec4(a.rgb*a.a,a.a),vec4(b.rgb*b.a,b.a),weight);
+ color.rgb=mix(color.rgb,vec3(color.a),glint);
 }`);
 const firstLayer=gl.getUniformLocation(transitionProgram,"first");
 const secondLayer=gl.getUniformLocation(transitionProgram,"second");
 const blendAmount=gl.getUniformLocation(transitionProgram,"amount");
+const blendDirection=gl.getUniformLocation(transitionProgram,"direction");
 let layers=[],layerWidth=0,layerHeight=0,lastBlend=0;
 function releaseLayers(){
  for(const layer of layers){
@@ -293,7 +309,7 @@ function prepareLayers(){
   }
  }
 }
-function blendScenes(time,amount,wave=-10,morph=null){
+function blendScenes(time,amount,wave=-10,morph=null,direction=0){
  lastBlend=performance.now();
  prepareLayers();
  for(let i=0;i<2;i++){
@@ -312,12 +328,19 @@ function blendScenes(time,amount,wave=-10,morph=null){
  gl.uniform1i(firstLayer,0);
  gl.uniform1i(secondLayer,1);
  gl.uniform1f(blendAmount,amount);
+ gl.uniform1i(blendDirection,direction);
  gl.drawArrays(gl.TRIANGLES,0,3);
  gl.activeTexture(gl.TEXTURE0);
 }
+function holdStage(){
+ if(current.planar){
+  rx=ry=0;
+  if(current.createSweep)current.holdUntil=performance.now()+stageHoldMs;
+ }
+}
 function advance(){
  dispose(current);current=next;next=null;window.meshTransitioning=false;
- if(current.planar)rx=ry=0;
+ holdStage();
 }
 function loadingTransition(time,elapsed){
  const morph={size:next.roundSize,shapeTime:time};
@@ -364,7 +387,10 @@ function frame(now){
   if(next){
    const elapsed=(now-transition)/1000;
    let done;
-   if(next.loadingSpin){
+   if(next.createSweep){
+    done=elapsed>=createSweepSeconds;
+    if(!done)blendScenes(time,clamp(elapsed/createSweepSeconds),-10,null,next.createSweep);
+   }else if(next.loadingSpin){
     done=elapsed>=next.sourceSeconds+spinnerSeconds;
     if(!done)loadingTransition(time,elapsed);
    }else if(current.loadingSpin){
